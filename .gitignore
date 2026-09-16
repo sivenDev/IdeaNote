@@ -48,3 +48,5 @@ Thumbs.db
 # Disposable local prototypes and experiments
 .playwright-mcp
 .vscode
+
+.codebase-memory

@@ -1,11 +1,11 @@
 {
     "schema_version": 2,
-    "commit": "6558b37e4a27bd36936e48914cc7389b3c1f1f67",
-    "indexed_at": "2026-09-02T04:29:36Z",
+    "commit": "4f37324295fcb08d61be6e21ec04115fd357cb93",
+    "indexed_at": "2026-09-02T10:12:06Z",
     "project": "Users-zhengxiwan-ide-workspace-idea-slide",
-    "nodes": 7062,
-    "edges": 17958,
-    "original_size": 20971520,
-    "compressed_size": 3585896,
+    "nodes": 7153,
+    "edges": 18231,
+    "original_size": 17563648,
+    "compressed_size": 3169539,
     "compression_level": 3
 }
