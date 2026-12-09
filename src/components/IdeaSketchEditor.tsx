@@ -558,8 +558,10 @@ export function IdeaSketchEditor({
     const timer = window.setTimeout(() => {
       // Autosave fires 800 ms after this timer with the same content, so the
       // draft would only duplicate it. Whenever autosave cannot do that
-      // (conflict, read-only, no saved path, disabled, or an earlier save is
-      // still in flight) the draft is written.
+      // (conflict, read-only, no saved path, disabled, or a save is still in
+      // flight) the draft is written. The autosave flush re-arms this timer,
+      // so a save that runs longer than the timer also gets one draft of the
+      // content it is writing, which covers a crash in the middle of it.
       if (isAutoSaveImminent({
         autoSaveEnabled,
         autoSaveInFlight: autoSavesInFlightRef.current > 0,
