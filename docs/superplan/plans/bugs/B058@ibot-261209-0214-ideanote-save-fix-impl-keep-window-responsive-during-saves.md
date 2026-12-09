@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "complete"
+status: "in_progress"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -230,6 +230,29 @@ Verification evidence (2026-12-09, Apple M4 Pro):
   - A file replaced by another process still raises `File conflict`, keeps the external bytes, and the draft restores x=60 after `kill -9`.
 - JS main-thread stall figures are not usable in this session either (WebView timers aligned to 1 s).
 - Not exercised in the running application: the two review scenarios themselves (they need an agent page operation or a three-save interleaving), rename during a save, Workspace mode, Windows, and the Markdown editor.
+
+## Task 7: Never offer this run's own draft for recovery, and keep Reload and "saved" honest
+
+Reopened on 2026-12-09 after the third independent review. Within the approved A/B/C scope; no format, text, or version change.
+
+**Defect:** (1) A first save or Save As with an edit in flight writes a draft at the new path; the recovery check, which runs once per draft location, then read that draft and offered it as "Unsaved recovery draft found". The prompt kept a cached copy after the draft was deleted, and Restore put that older copy back over content saved since. (2) `saveDocument` resolved `true` from a comparison made before several awaits, so an edit made in that tail was dropped by Close, a document switch, or exit. (3) Reload from disk did not take a turn in the save queue: during an in-flight Save As it loaded the old file, and the next autosave wrote that over the file Save As had just written.
+**Outcome:** A recovery draft is offered only when an earlier run of the application left it behind; the prompt goes away when its draft is deleted or when edits of this run are saved; Restore and Reload are serialized with the document's saves; a caller that drops a document after saving checks again that the file holds the editor's content. Second invariant: nothing replaces newer content with older content without the user being asked.
+**Files:**
+- Modify: `src/lib/documentSaveFlow.ts`
+- Modify: `src/components/EditorLayout.tsx`
+- Test: `tests/documentSaveFlow.test.mjs`
+
+**Change Map:**
+- `documentSaveFlow.ts`: owns the recovery check, the prompt state, Restore, Discard, "Not now", and Reload. Draft locations this run wrote or deleted, and the path a save moved the document to, count as checked. Saving edits of this run hides the prompt; saving the unedited document keeps the offered draft and its prompt. `saveDocument` compares again before it returns, and `isContentSaved` lets callers check before dropping a document.
+- `EditorLayout.tsx`: delegates the recovery prompt and Reload to the flow; Close, document switch, and session exit re-check `isContentSaved` after saving.
+
+**Verification:**
+- Red/green: the review probes P1, P1b, P2 and the first-save recovery-prompt scenario fail on the unfixed branch and pass after the fix as behavior tests in `tests/documentSaveFlow.test.mjs`.
+- `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
+- Instrumented release build: the review sequence (first save, edit during the save, autosaves), `kill -9` recovery, and the earlier regression checks.
+
+- [ ] The run's own drafts are never offered and Restore cannot roll saved content back.
+- [ ] Close, switch, exit, and Reload are audited against both invariants.
 
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
