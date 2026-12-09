@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "in_progress"
+status: "complete"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -286,8 +286,17 @@ Reopened on 2026-12-09 after the fourth independent review (verdict: approve; th
 - `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
 - Instrumented release build: the review sequence (reopen with a prompt, external replacement, Restore), plain `kill -9` recovery, and the third-round sequence (edit during a first save).
 
-- [ ] Restore after an external change does not overwrite the foreign version and ends in `conflict`.
-- [ ] "Not now" and a slowly read draft keep the earlier run's draft.
+- [x] Restore after an external change does not overwrite the foreign version and ends in `conflict`.
+- [x] "Not now" and a slowly read draft keep the earlier run's draft.
+
+Verification evidence (2026-12-09, Apple M4 Pro):
+- Red on `0fc6aeb`: 10 of the 12 new tests fail (N1, N1b, N2, N3, N3b, N6 with 10 foreign writes replaced in 1500 rounds, and four variants: unreported foreign write, conflict found by a manual save, unchanged save after Reload, rename reset); the two controls pass. Green: `tests/documentSaveFlow.test.mjs` 55 of 55.
+- `npm run build` passes. `cargo test`: 188 passed (no Rust change). Frontend: 776 tests, 771 pass, 4 skipped, 1 known unrelated failure (`tests/recentFiles.test.mjs`, Recents timeline).
+- Instrumented release build of `150051d`: `kill -9` with file x=3 and draft x=6; reopen shows "Recovered from …"; another program replaces the file (x=0) one second later and the application reports File changed; Restore puts the draft in memory (x=6, dirty) and the document into File conflict; no `save_file` follows, the file stays x=0, the draft file stays.
+- Same build, control: `kill -9`, reopen, Restore with nothing else touching the file: x=6 is saved two seconds later and the draft is deleted.
+- Same build, `load_recovery_draft` delayed 6 s, two edits right after reopening: the autosave at 2.4 s deletes no draft; the prompt appears when the read returns, with the source-changed text; Restore ends in File conflict, the file keeps this run's x=9, the draft file stays.
+- Same build, third-review sequence (untitled document, Cmd+S delayed 3 s, edit during the save, autosaves): no prompt at any step, file x=6, no draft left.
+- Not exercised in the running application: "Not now", Reload of a foreign version followed by Restore, the rename reset (flow tests only); Workspace mode, the Markdown editor, Windows.
 
 Not changed, by decision: Restore clicked while a save of this run's own edits is still running keeps the outcome chosen in Task 7 (the draft wins); a standalone rename still resets a reported conflict to `editable` for ordinary saves (`appStoreReducer` `UPDATE_DOCUMENT_PATH`, present on master), which Restore no longer relies on but a later save can still pass.
 
