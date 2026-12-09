@@ -102,6 +102,10 @@ interface CompletedSave {
 }
 
 interface PendingRecoveryPrompt extends RecoveryPromptState {
+  /** Where the offered draft is stored. */
+  scope: RecoveryScope;
+  /** Whether the file at `scope` is still the offered draft, not a newer one of this run. */
+  onDisk: boolean;
   /** What the editor held when the draft was offered. */
   baseline: DocumentModel | undefined;
 }
@@ -119,7 +123,10 @@ interface PendingRecoveryPrompt extends RecoveryPromptState {
  * Second invariant: nothing replaces newer content with older content
  * without the user being asked. Reload and Restore therefore take their turn
  * in the document's save queue, and a recovery draft is only ever offered
- * when an earlier run of the application left it behind.
+ * when an earlier run of the application left it behind. Such a draft is
+ * the user's to decide about: saves leave its file alone while it is
+ * offered, and once this run has saved its own content, restoring the draft
+ * no longer overwrites the file but asks for Save As.
  */
 export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSaveFlow {
   // What the last successful save of each document wrote, and where.
@@ -152,12 +159,24 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     await host.deleteRecoveryDraft(scope).catch((error) => console.warn("Failed to clear recovery draft:", error));
   };
 
+  const isOfferedDraftAt = (scope: RecoveryScope | undefined): boolean =>
+    Boolean(recoveryPrompt?.onDisk) && locationOf(recoveryPrompt?.scope) === locationOf(scope);
+
+  // The document's draft is discarded together with its content (Close or
+  // exit without saving): a prompt offering it has nothing left to restore.
   const clearRecovery = async (document: DocumentSession): Promise<void> => {
-    // The draft is gone, so the same content must be writable again, and a
-    // prompt that offers the deleted draft has nothing left to restore.
+    // The draft is gone, so the same content must be writable again.
     host.recoveryDrafts.forget(document.id);
     hideRecoveryPrompt(document.id);
     await deleteDraftAt(recoveryScopeForDocument(document, host.getWorkspace()?.root));
+  };
+
+  // The document's content is on disk, so this run's draft of it is
+  // redundant. A draft of an earlier run that is still being offered is not
+  // this run's to delete: the user has not answered yet.
+  const clearSavedDraft = async (document: DocumentSession, scope: RecoveryScope | undefined): Promise<void> => {
+    host.recoveryDrafts.forget(document.id);
+    if (!isOfferedDraftAt(scope)) await deleteDraftAt(scope);
   };
 
   // Identical content is written once per draft location: editor models are
@@ -168,6 +187,9 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     const location = JSON.stringify(scope);
     if (!host.recoveryDrafts.claim(document.id, model, location)) return;
     markOwnLocation(scope);
+    // From here on the file at this location is this run's draft; the
+    // offered one lives on in the prompt only.
+    if (recoveryPrompt && isOfferedDraftAt(scope)) recoveryPrompt.onDisk = false;
     try {
       await host.writeRecoveryDraft(scope, createRecoveryDraft(document, model));
     } catch (error) {
@@ -202,13 +224,16 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
   ): Promise<boolean> => {
     const { savedPath } = options;
     const current = currentModel(document.id) ?? savedModel;
-    // A draft from an earlier run that is still being offered stays, with
-    // its prompt, across a save of the content the document was opened
-    // with: that save puts nothing newer than the draft on disk. Once edits
-    // of this run are saved, the draft is older than the file and goes.
-    const keepsOfferedDraft = recoveryPrompt?.sessionId === document.id
-      && recoveryPrompt.baseline === savedModel
-      && !document.isDirty;
+    // A draft of an earlier run that is still being offered was made
+    // against the file as it was. Once this run saves content of its own,
+    // restoring that draft must not overwrite the file any more, exactly as
+    // when another program changed the file. Saving the content the
+    // document was opened with changes nothing in that respect.
+    const offered = recoveryPrompt?.sessionId === document.id ? recoveryPrompt : undefined;
+    if (offered && !offered.sourceChanged && (document.isDirty || offered.baseline !== savedModel)) {
+      offered.sourceChanged = true;
+      host.showRecoveryPrompt({ sessionId: offered.sessionId, draft: offered.draft, sourceChanged: true });
+    }
     const saved: DocumentSession = savedPath === undefined
       ? { ...document, sourceModified: sourceModified ?? document.sourceModified }
       : { ...document, mode: "standalone", filePath: normalizeDocumentPath(savedPath), sourceModified };
@@ -225,12 +250,11 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     }
     if (current === savedModel) {
       host.dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified });
-      if (!keepsOfferedDraft) await clearRecovery(document);
+      await clearSavedDraft(document, previousScope);
       return true;
     }
     host.dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId: document.id, sourceModified });
     host.dispatch({ type: "MARK_DOCUMENT_DIRTY", sessionId: document.id });
-    if (!keepsOfferedDraft) hideRecoveryPrompt(document.id);
     // An autosave leaves the existing draft alone: the editor's draft timer
     // wrote one while the save was in flight, and the next autosave follows.
     if (!options.draftNewerContent) return false;
@@ -245,7 +269,7 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
       console.warn("Recovery draft could not be written after saving:", error);
       return false;
     }
-    if (locationOf(previousScope) !== locationOf(savedScope) && !keepsOfferedDraft) await deleteDraftAt(previousScope);
+    if (locationOf(previousScope) !== locationOf(savedScope) && !isOfferedDraftAt(previousScope)) await deleteDraftAt(previousScope);
     return false;
   };
 
@@ -435,6 +459,8 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
       sessionId: current.id,
       draft,
       sourceChanged: classification === "source-changed",
+      scope,
+      onDisk: true,
       baseline: currentModel(current.id),
     };
     host.showRecoveryPrompt({ sessionId: current.id, draft, sourceChanged: recoveryPrompt.sourceChanged });
@@ -456,9 +482,10 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
 
   const restoreRecovery = async (sessionId: string): Promise<boolean> => {
     if (recoveryPrompt?.sessionId !== sessionId) return false;
-    // The user chose the draft now; a save that is still running does not
-    // take that choice back. The draft cannot be this run's own, so it is
-    // never an older copy of what this run saved.
+    // The user chose the draft as it is offered now; a save that is still
+    // running does not take that choice back. The draft cannot be this
+    // run's own, so it is never an older copy of what this run wrote, and
+    // after this run saved its own content it is restored for Save As only.
     const { draft, sourceChanged } = recoveryPrompt;
     hideRecoveryPrompt(sessionId);
     return host.saveQueue.runExclusive([sessionId], async () => {
@@ -488,9 +515,11 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
 
   const discardRecovery = async (sessionId: string): Promise<void> => {
     if (recoveryPrompt?.sessionId !== sessionId) return;
-    const document = host.getDocument(sessionId);
-    if (document) await clearRecovery(document);
-    else hideRecoveryPrompt(sessionId);
+    const { scope, onDisk } = recoveryPrompt;
+    hideRecoveryPrompt(sessionId);
+    // A newer draft of this run at the same place protects unsaved edits
+    // and is not what the user discarded.
+    if (onDisk) await deleteDraftAt(scope);
   };
 
   const postponeRecovery = (sessionId: string): void => hideRecoveryPrompt(sessionId);
@@ -527,7 +556,8 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
         host.dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId, sourceModified: opened.sourceModified });
         forgetBookkeeping(sessionId);
         completedSaves.set(sessionId, { model: opened.model, mode: document.mode, filePath: document.filePath });
-        await clearRecovery(document);
+        if (recoveryPrompt?.sessionId === sessionId) recoveryPrompt.baseline = opened.model;
+        await clearSavedDraft(document, recoveryScopeForDocument(document, host.getWorkspace()?.root));
         await waitForAdoptedModel(sessionId, opened.model);
       } catch (error) {
         await host.notify(`Failed to reload file: ${error instanceof Error ? error.message : String(error)}`, { title: "Reload Error", kind: "error" });

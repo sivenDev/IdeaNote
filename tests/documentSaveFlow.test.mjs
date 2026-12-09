@@ -867,47 +867,96 @@ async function killedWithDraft() {
   return { run, m1 };
 }
 
-test('an offered draft disappears once edits of this run are saved, and Restore cannot bring it back', async () => {
-  const { run } = await killedWithDraft();
+test('once this run saves its own edits, an offered draft stays on disk and Restore no longer overwrites the file', async () => {
+  const { run, m1 } = await killedWithDraft();
   const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
   await tick();
-  assert.equal(h.prompt()?.draft.model.label, 'M1');
+  assert.equal(h.prompt()?.draft.model, m1);
+  assert.equal(h.prompt().sourceChanged, false);
+  // The same happens without the user: an editor that normalizes the
+  // document on open makes it dirty and autosave runs two seconds later.
   const m2 = h.edit('M2');
   assert.equal(await h.fireAutoSaveTimer(), 'saved');
-  assert.equal(h.prompt(), undefined, 'the file now holds content newer than the draft, and the draft is deleted');
-  assert.deepEqual(h.draftLabels(), []);
-  assert.equal(await h.flow.restoreRecovery(h.id), false);
-  assert.equal(h.editor.model, m2);
-  assert.equal(h.disk.get('/docs/a.is').model, m2);
+  assert.equal(h.document().isDirty, false);
+  assert.equal(h.prompt()?.draft.model, m1, 'the draft of the killed run is still offered');
+  assert.equal(h.prompt().sourceChanged, true, 'but the file has changed since it was made');
+  assert.deepEqual(h.draftLabels(), ['M1'], 'and its file is not deleted before the user answers');
+
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  assert.equal(h.editor.model, m1);
+  assert.equal(h.document().status, 'conflict', 'restored for review and Save As');
+  assert.equal(h.document().isDirty, true);
+  assert.equal(await h.fireAutoSaveTimer(), 'idle', 'autosave does not run on a conflict');
+  assert.equal(h.disk.get('/docs/a.is').model, m2, 'the content saved by this run is not overwritten');
 });
 
-test('an offered draft also disappears when a save of this run\'s edits leaves newer edits dirty', async () => {
-  const { run } = await killedWithDraft();
+test('an offered draft is marked the same way when a save of this run\'s edits leaves newer edits dirty', async () => {
+  const { run, m1 } = await killedWithDraft();
   const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
   await tick();
   h.edit('M2');
   const gate = h.holdNextSave();
   const auto = h.fireAutoSaveTimer();
   await tick();
-  const m3 = h.edit('M3');
+  h.edit('M3');
   gate.resolve();
   assert.equal(await auto, 'unsaved-edits');
-  assert.equal(h.prompt(), undefined);
-  assert.equal(await h.flow.restoreRecovery(h.id), false);
-  assert.equal(h.editor.model, m3);
+  assert.equal(h.prompt()?.draft.model, m1);
+  assert.equal(h.prompt().sourceChanged, true);
   assert.equal(h.document().isDirty, true);
 });
 
-test('saving the unedited document keeps the offered draft and its prompt', async () => {
+test('an unanswered offered draft is still there for the next run', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const second = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  second.edit('M2');
+  assert.equal(await second.fireAutoSaveTimer(), 'saved');
+  const third = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: second.kill() });
+  await tick();
+  assert.equal(third.editor.model.label, 'M2');
+  assert.equal(third.prompt()?.draft.model, m1);
+  assert.equal(third.prompt().sourceChanged, true, 'the file is newer than the draft');
+});
+
+test('a newer draft of this run replaces the offered file; saving deletes it and the offer keeps its copy', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.edit('M2');
+  const gate = h.holdNextSave();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  await h.fireDraftTimer();               // a save in flight: this run's edit gets its draft
+  assert.deepEqual(h.draftLabels(), ['M2']);
+  gate.resolve();
+  assert.equal(await saving, true);
+  assert.deepEqual(h.draftLabels(), [], 'this run\'s draft is redundant once its content is saved');
+  assert.equal(h.prompt()?.draft.model, m1);
+  // Discard has no file left to delete and must not touch later drafts.
+  h.reportExternalChange('X');
+  h.edit('M3');
+  await h.fireDraftTimer();
+  await h.flow.discardRecovery(h.id);
+  assert.equal(h.prompt(), undefined);
+  assert.deepEqual(h.draftLabels(), ['M3']);
+});
+
+test('saving the unedited document leaves the offered draft restorable onto the file', async () => {
   const { run, m1 } = await killedWithDraft();
   const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
   await tick();
   assert.equal(await h.flow.saveDocument(h.document()), true);
-  assert.equal(h.prompt()?.draft.model, m1, 'nothing newer than the draft was saved');
-  assert.deepEqual(h.draftLabels(), ['M1'], 'the draft survives for a later start as well');
+  assert.equal(h.prompt()?.draft.model, m1);
+  assert.equal(h.prompt().sourceChanged, false, 'nothing newer than the draft was saved');
+  assert.deepEqual(h.draftLabels(), ['M1']);
   assert.equal(await h.flow.restoreRecovery(h.id), true);
   assert.equal(h.editor.model, m1);
+  assert.equal(h.document().status, 'editable');
   assert.equal(h.document().isDirty, true);
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.disk.get('/docs/a.is').model, m1);
+  assert.deepEqual(h.draftLabels(), [], 'answered: the next save deletes the draft');
 });
 
 test('Discard deletes the offered draft and Not now keeps it', async () => {
