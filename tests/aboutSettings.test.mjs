@@ -43,8 +43,8 @@ test('runtime version uses the native application API without inventing a browse
 
 test('About opens only the two official HTTPS GitHub destinations', async () => {
   assert.deepEqual(APP_DESTINATIONS, {
-    repository: 'https://github.com/sivenDev/IdeaSlide',
-    releases: 'https://github.com/sivenDev/IdeaSlide/releases',
+    repository: 'https://github.com/sivenDev/IdeaNote',
+    releases: 'https://github.com/sivenDev/IdeaNote/releases',
   });
 
   const opened = [];

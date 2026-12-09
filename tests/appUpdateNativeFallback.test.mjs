@@ -17,7 +17,7 @@ test('frontend official fallback uses correlated native updater commands', () =>
 });
 
 test('native fallback pins the official endpoint and preserves updater verification', () => {
-  assert.match(native, /https:\/\/github\.com\/sivenDev\/IdeaSlide\/releases\/latest\/download\/latest\.json/);
+  assert.match(native, /https:\/\/github\.com\/sivenDev\/IdeaNote\/releases\/latest\/download\/latest\.json/);
   assert.match(native, /expected_version/);
   assert.match(native, /\.download\(/);
   assert.match(native, /update\.install\(&bytes\.0\)/);
