@@ -52,8 +52,10 @@ import {
   clampWorkspacePanelWidth,
 } from "../lib/panelSizing";
 import { classifyRecoveryDraft, createRecoveryDraft, recoveryScopeForDocument, type RecoveryDraft } from "../lib/recovery";
+import { createDocumentSaveQueue } from "../lib/documentSaveQueue";
 import {
   classifyInspectedDocument,
+  classifySaveTargetInspection,
   isApplicationOwnedStandaloneInspection,
 } from "../lib/externalFileChanges";
 import {
@@ -209,12 +211,15 @@ export function EditorLayout({
   const standaloneWriteGeneration = useRef(new Map<string, number>());
   const standaloneWritesInProgress = useRef(new Map<string, number>());
   const standaloneExpectedModified = useRef(new Map<string, string>());
+  const saveQueue = useRef(createDocumentSaveQueue()).current;
   const checkedRecoveryKeys = useRef(new Set<string>());
   const workspaceAgentGeneration = useRef({ key: "", value: 0 });
   const agentDefaultApplied = useRef(false);
   const closeInProgress = useRef(false);
   const latestDocuments = useRef(state.documents);
   latestDocuments.current = state.documents;
+  const latestWorkspace = useRef(state.workspace);
+  latestWorkspace.current = state.workspace;
   const activeDocument = state.documents.find((document) => document.id === state.activeSessionId);
   const hasAgentContext = Boolean(activeDocument || state.workspace);
   const effectiveReadOnly = readOnly
@@ -442,13 +447,15 @@ export function EditorLayout({
     if (scope) await deleteRecoveryDraft(scope).catch((error) => console.warn("Failed to clear recovery draft:", error));
   }, [state.workspace?.root]);
 
+  // Reads the latest state through refs so the callback identity stays stable;
+  // editors use it in timers that must not be re-armed by unrelated updates.
   const handleWriteRecovery = useCallback(async (sessionId: string, model: DocumentModel) => {
-    const document = state.documents.find((candidate) => candidate.id === sessionId);
+    const document = latestDocuments.current.find((candidate) => candidate.id === sessionId);
     if (!document) return;
-    const scope = recoveryScopeForDocument(document, state.workspace?.root);
+    const scope = recoveryScopeForDocument(document, latestWorkspace.current?.root);
     if (!scope) return;
     await writeRecoveryDraft(scope, createRecoveryDraft(document, model));
-  }, [state.documents, state.workspace?.root]);
+  }, []);
 
   const inspectDocumentTarget = useCallback(async (document: DocumentSession): Promise<boolean> => {
     if (!document.filePath) return true;
@@ -456,16 +463,23 @@ export function EditorLayout({
       ? joinWorkspacePath(state.workspace.root, document.filePath)
       : document.filePath;
     const inspection = await inspectFile(path);
-    const decision = classifyInspectedDocument(document, inspection);
-    if (decision.kind === "none") return true;
+    // A save that finished moments ago may not have reached this snapshot
+    // yet, so compare against the freshest document and the application's own
+    // last write before calling the disk state an external change.
+    const current = latestDocuments.current.find((candidate) => candidate.id === document.id) ?? document;
+    const decision = classifySaveTargetInspection(current, inspection, saveQueue.ownedWrite(document.id));
+    if (decision.kind === "none") {
+      saveQueue.noteVerifiedTarget(document.id, inspection.modified);
+      return true;
+    }
     dispatch({ type: "APPLY_DOCUMENT_INSPECTION", sessionId: document.id, inspection });
-    setHiddenExternalNotices((current) => {
-      const next = new Set(current);
+    setHiddenExternalNotices((hidden) => {
+      const next = new Set(hidden);
       next.delete(document.id);
       return next;
     });
     return false;
-  }, [dispatch, state.workspace]);
+  }, [dispatch, saveQueue, state.workspace]);
 
   const saveStandaloneDocumentWithTracking = useCallback(async (
     document: DocumentSession,
@@ -559,8 +573,8 @@ export function EditorLayout({
   }, [activeDocument, state.workspace?.root]);
 
   const saveDocument = useCallback(async (document: DocumentSession, forceSaveAs = false): Promise<boolean> => {
-    const model = documentSnapshotProviders.current.get(document.id)?.() ?? document.model;
-    if (!model || document.status === "legacy-protected" || document.status === "unsupported") return false;
+    const initialModel = documentSnapshotProviders.current.get(document.id)?.() ?? document.model;
+    if (!initialModel || document.status === "legacy-protected" || document.status === "unsupported") return false;
     if (!forceSaveAs && ["external-change", "conflict", "missing", "read-only", "root-missing"].includes(document.status)) {
       await message("IdeaNote will not overwrite this file until the external change is resolved. Reload it or use Save As.", {
         title: "Resolve File Change",
@@ -568,87 +582,105 @@ export function EditorLayout({
       });
       return false;
     }
-    try {
-      setIsSaving(true);
-      if (!forceSaveAs && document.mode === "workspace" && state.workspace?.readOnly) {
-        await message("This Workspace is read-only. Use Save As to save the document elsewhere.", {
-          title: "Read-only Workspace",
-          kind: "warning",
-        });
-        return false;
-      }
-      if (!forceSaveAs && document.filePath && !await inspectDocumentTarget(document)) return false;
-      if (document.mode === "workspace" && state.workspace && document.filePath && !forceSaveAs) {
-        const result = await saveWorkspaceDocument(state.workspace.root, document.filePath, model);
-        dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified: result.sourceModified });
-        await clearRecoveryForDocument(document);
-        if (!result.metadataError) dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
-        if (result.metadataError) {
-          await message(`The document was saved, but Workspace state could not be saved: ${result.metadataError}`, { title: "Workspace State Warning", kind: "warning" });
-        }
-        return true;
-      }
-      let path = forceSaveAs ? "" : document.filePath;
-      if (!path) path = await chooseStandaloneSavePath(document.displayName || "Untitled.is", model.type) ?? "";
-      if (!path) return false;
-      const inspection = await saveStandaloneDocumentWithTracking(document, model, path);
-      await clearRecoveryForDocument(document);
-      dispatch({ type: "UPDATE_DOCUMENT_PATH", sessionId: document.id, filePath: path, mode: "standalone" });
-      dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified: inspection.modified ?? undefined });
+    // Manual saves share the per-document queue with autosave so two writes
+    // of one document never overlap.
+    const outcome = await saveQueue.run(document.id, async () => {
+      // Snapshot again after waiting so edits made during an earlier save
+      // are part of this one.
+      const model = documentSnapshotProviders.current.get(document.id)?.() ?? initialModel;
       try {
-        await addRecentFile(path);
-      } catch (error) {
-        await message(`The document was saved, but Recents could not be updated: ${error instanceof Error ? error.message : String(error)}`, {
-          title: "Document Saved",
-          kind: "warning",
-        });
+        setIsSaving(true);
+        if (!forceSaveAs && document.mode === "workspace" && state.workspace?.readOnly) {
+          await message("This Workspace is read-only. Use Save As to save the document elsewhere.", {
+            title: "Read-only Workspace",
+            kind: "warning",
+          });
+          return false;
+        }
+        if (!forceSaveAs && document.filePath && !await inspectDocumentTarget(document)) return false;
+        if (document.mode === "workspace" && state.workspace && document.filePath && !forceSaveAs) {
+          const result = await saveWorkspaceDocument(state.workspace.root, document.filePath, model);
+          saveQueue.recordOwnedWrite(document.id, result.sourceModified);
+          dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified: result.sourceModified });
+          await clearRecoveryForDocument(document);
+          if (!result.metadataError) dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
+          if (result.metadataError) {
+            await message(`The document was saved, but Workspace state could not be saved: ${result.metadataError}`, { title: "Workspace State Warning", kind: "warning" });
+          }
+          return true;
+        }
+        let path = forceSaveAs ? "" : document.filePath;
+        if (!path) path = await chooseStandaloneSavePath(document.displayName || "Untitled.is", model.type) ?? "";
+        if (!path) return false;
+        const inspection = await saveStandaloneDocumentWithTracking(document, model, path);
+        saveQueue.recordOwnedWrite(document.id, inspection.modified);
+        await clearRecoveryForDocument(document);
+        dispatch({ type: "UPDATE_DOCUMENT_PATH", sessionId: document.id, filePath: path, mode: "standalone" });
+        dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified: inspection.modified ?? undefined });
+        try {
+          await addRecentFile(path);
+        } catch (error) {
+          await message(`The document was saved, but Recents could not be updated: ${error instanceof Error ? error.message : String(error)}`, {
+            title: "Document Saved",
+            kind: "warning",
+          });
+        }
+        await refreshNavigation();
+        return true;
+      } catch (cause) {
+        await message(`Failed to save file: ${cause instanceof Error ? cause.message : String(cause)}`, { title: "Save Error", kind: "error" });
+        return false;
+      } finally {
+        setIsSaving(false);
       }
-      await refreshNavigation();
-      return true;
-    } catch (cause) {
-      await message(`Failed to save file: ${cause instanceof Error ? cause.message : String(cause)}`, { title: "Save Error", kind: "error" });
-      return false;
-    } finally {
-      setIsSaving(false);
-    }
-  }, [clearRecoveryForDocument, dispatch, inspectDocumentTarget, refreshNavigation, saveStandaloneDocumentWithTracking, state.workspace]);
+    });
+    return outcome.status === "completed" && outcome.value;
+  }, [clearRecoveryForDocument, dispatch, inspectDocumentTarget, refreshNavigation, saveQueue, saveStandaloneDocumentWithTracking, state.workspace]);
 
   const handleRegisterSnapshot = useCallback((sessionId: string, provider?: () => DocumentModel) => {
     if (provider) documentSnapshotProviders.current.set(sessionId, provider);
     else documentSnapshotProviders.current.delete(sessionId);
   }, []);
 
-  const handleAutoSave = useCallback(async (sessionId: string, model: DocumentModel) => {
-    const document = state.documents.find((candidate) => candidate.id === sessionId);
-    if (!document || !document.filePath || document.status !== "editable") {
-      throw new Error("Auto-save requires an editable document with a saved path");
-    }
-    if (document.readOnly || (document.mode === "workspace" && (!state.workspace || state.workspace.readOnly))) {
-      throw new Error("Auto-save paused because the file is not writable");
-    }
-    if (!await inspectDocumentTarget(document)) {
-      throw new Error("Auto-save paused because the file changed or is not writable");
-    }
-    setIsSaving(true);
-    try {
-      let sourceModified: string | undefined;
-      if (document.mode === "workspace") {
-        const workspace = state.workspace;
-        if (!workspace) throw new Error("Auto-save requires an open Workspace");
-        const result = await saveWorkspaceDocument(workspace.root, document.filePath, model);
-        sourceModified = result.sourceModified;
-        if (!result.metadataError) dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
-        if (result.metadataError) console.warn(`Workspace metadata was not updated: ${result.metadataError}`);
-      } else {
-        const inspection = await saveStandaloneDocumentWithTracking(document, model);
-        sourceModified = inspection.modified ?? undefined;
+  const handleAutoSave = useCallback(async (sessionId: string, model: DocumentModel): Promise<boolean> => {
+    // One save per document at a time. A request that is still waiting when a
+    // newer one arrives is dropped, so slow saves do not pile up.
+    const outcome = await saveQueue.run(sessionId, async () => {
+      // Read the state after waiting for the previous save, not the snapshot
+      // from when the autosave timer fired.
+      const document = latestDocuments.current.find((candidate) => candidate.id === sessionId);
+      const workspace = latestWorkspace.current;
+      if (!document || !document.filePath || document.status !== "editable") {
+        throw new Error("Auto-save requires an editable document with a saved path");
       }
-      pendingAutoSaveModified.current.set(sessionId, sourceModified);
-      dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId, sourceModified });
-    } finally {
-      setIsSaving(false);
-    }
-  }, [dispatch, inspectDocumentTarget, saveStandaloneDocumentWithTracking, state.documents, state.workspace]);
+      if (document.readOnly || (document.mode === "workspace" && (!workspace || workspace.readOnly))) {
+        throw new Error("Auto-save paused because the file is not writable");
+      }
+      if (!await inspectDocumentTarget(document)) {
+        throw new Error("Auto-save paused because the file changed or is not writable");
+      }
+      setIsSaving(true);
+      try {
+        let sourceModified: string | undefined;
+        if (document.mode === "workspace") {
+          if (!workspace) throw new Error("Auto-save requires an open Workspace");
+          const result = await saveWorkspaceDocument(workspace.root, document.filePath, model);
+          sourceModified = result.sourceModified;
+          if (!result.metadataError) dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
+          if (result.metadataError) console.warn(`Workspace metadata was not updated: ${result.metadataError}`);
+        } else {
+          const inspection = await saveStandaloneDocumentWithTracking(document, model);
+          sourceModified = inspection.modified ?? undefined;
+        }
+        saveQueue.recordOwnedWrite(sessionId, sourceModified);
+        pendingAutoSaveModified.current.set(sessionId, sourceModified);
+        dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId, sourceModified });
+      } finally {
+        setIsSaving(false);
+      }
+    }, { coalescible: true });
+    return outcome.status === "completed";
+  }, [dispatch, inspectDocumentTarget, saveQueue, saveStandaloneDocumentWithTracking]);
 
   const handleAutoSaveComplete = useCallback(async (sessionId: string) => {
     const document = state.documents.find((candidate) => candidate.id === sessionId);

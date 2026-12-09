@@ -39,7 +39,7 @@ interface MarkdownEditorProps {
   onModelChange: (sessionId: string, model: MarkdownDocument) => void;
   onEditorStateChange: (sessionId: string, editorState: MarkdownEditorState) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => DocumentModel) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<void>;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<boolean | void>;
   onAutoSaveComplete: (sessionId: string) => void;
   onWriteRecovery: (sessionId: string, model: DocumentModel) => Promise<void>;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;

@@ -127,6 +127,32 @@ export function classifyInspectedDocument(
   return { kind: "none" };
 }
 
+/**
+ * Save-time inspection. On top of `classifyInspectedDocument` it accepts one
+ * extra case: the disk shows the modification time of the application's own
+ * last save and the document snapshot still holds exactly the state that save
+ * replaced. That happens when a save finished moments ago and the store has
+ * not delivered the new `sourceModified` yet. Every other difference is still
+ * an external change.
+ */
+export function classifySaveTargetInspection(
+  document: DocumentSession,
+  inspection: InspectedFileState,
+  ownedWrite?: { modified: string; replaced?: string },
+): ExternalDocumentDecision {
+  const decision = classifyInspectedDocument(document, inspection);
+  if (
+    decision.kind === "modified"
+    && document.status !== "missing"
+    && ownedWrite
+    && inspection.modified === ownedWrite.modified
+    && document.sourceModified === ownedWrite.replaced
+  ) {
+    return { kind: "none" };
+  }
+  return decision;
+}
+
 function sortEntries(entries: WorkspaceEntry[]): WorkspaceEntry[] {
   const rank = (entry: WorkspaceEntry) => entry.kind === "directory" ? 0 : entry.kind === "file" ? 1 : 2;
   return [...entries].sort((left, right) => rank(left) - rank(right)

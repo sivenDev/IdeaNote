@@ -19,7 +19,7 @@ export interface DocumentEditorContributionProps {
   onDirty: (sessionId: string) => void;
   onEditorStateChange: (sessionId: string, editorState: DocumentSession["editorState"]) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => DocumentModel) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<void>;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<boolean | void>;
   onAutoSaveComplete: (sessionId: string) => void;
   onWriteRecovery: (sessionId: string, model: DocumentModel) => Promise<void>;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;

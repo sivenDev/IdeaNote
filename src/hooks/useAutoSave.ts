@@ -10,7 +10,8 @@ interface UseAutoSaveOptions {
   isDirty: boolean;
   getModel: () => DocumentModel;
   getEditVersion: () => number;
-  onSave: (model: DocumentModel) => Promise<void>;
+  /** Resolves `false` when the run did not persist the model (for example it was superseded). */
+  onSave: (model: DocumentModel) => Promise<boolean | void>;
   onSaveComplete: () => void;
   onSaveError: (error: Error) => void;
   debounceMs?: number;
@@ -41,7 +42,8 @@ export function useAutoSave({
     const timeout = window.setTimeout(async () => {
       try {
         const editVersion = callbacksRef.current.getEditVersion();
-        await callbacksRef.current.onSave(callbacksRef.current.getModel());
+        const saved = await callbacksRef.current.onSave(callbacksRef.current.getModel());
+        if (saved === false) return;
         if (
           triggerKeyRef.current === scheduledKey
           && callbacksRef.current.getEditVersion() === editVersion
