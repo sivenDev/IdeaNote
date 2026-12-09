@@ -455,7 +455,7 @@ Agent assistant responses can show Markdown syntax and collapsed headings or par
 
 ## B058@ibot-261209-0214-ideanote-save-fix-impl: Keep the window responsive while large documents save
 
-- status: accepted
+- status: done
 - created: 2026-12-09
 
 Editing a large multi-page .is document (hundreds of MB of embedded images) freezes the window for several seconds after every editing pause. save_file, save_workspace_document, and write_recovery_draft run synchronously on the native main thread, the recovery draft is written two or three times per pause on top of the autosave, and continuing to edit while a save takes longer than about two seconds raises a false File conflict that stops autosave. Expected: persistence runs off the main thread with per-file ordering, one recovery draft at most per pause (skipped when autosave is about to run, kept whenever autosave is unavailable), and no false conflict while real external changes are still never overwritten silently. The file format and save protocol stay unchanged.
