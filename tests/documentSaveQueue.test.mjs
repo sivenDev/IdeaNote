@@ -141,3 +141,55 @@ test('a real external modification is still blocked and never overwritten', asyn
   assert.equal(harness.disk.content, 'external-content');
   assert.equal(harness.disk.writes, 1);
 });
+
+test('an exclusive operation waits for the running save, holds later saves, and supersedes nothing', async () => {
+  const saveQueue = createDocumentSaveQueue();
+  const saveGate = deferred();
+  const renameGate = deferred();
+  const events = [];
+  const running = saveQueue.run('s', async () => { events.push('save-1:start'); await saveGate.promise; events.push('save-1:end'); }, { coalescible: true });
+  const waiting = saveQueue.run('s', async () => { events.push('autosave'); }, { coalescible: true });
+  const rename = saveQueue.runExclusive(['s'], async () => { events.push('rename:start'); await renameGate.promise; events.push('rename:end'); return 'renamed'; });
+  await tick();
+  assert.deepEqual(events, ['save-1:start']);
+  saveGate.resolve();
+  await running;
+  assert.equal((await waiting).status, 'completed', 'a rename saves nothing, so it must not drop a waiting autosave');
+  await tick();
+  assert.deepEqual(events, ['save-1:start', 'save-1:end', 'autosave', 'rename:start']);
+  assert.equal(saveQueue.isBusy('s'), true);
+  const later = saveQueue.run('s', async () => { events.push('save-2'); });
+  await tick();
+  assert.deepEqual(events.includes('save-2'), false, 'saves wait while the path is changing');
+  renameGate.resolve();
+  assert.equal(await rename, 'renamed');
+  await later;
+  assert.deepEqual(events, ['save-1:start', 'save-1:end', 'autosave', 'rename:start', 'rename:end', 'save-2']);
+});
+
+test('an exclusive operation over several documents holds all of them and overlapping ones do not deadlock', async () => {
+  const saveQueue = createDocumentSaveQueue();
+  const gate = deferred();
+  const events = [];
+  const first = saveQueue.runExclusive(['b', 'a'], async () => { events.push('first:start'); await gate.promise; events.push('first:end'); });
+  const second = saveQueue.runExclusive(['a', 'b', 'a'], async () => { events.push('second'); });
+  const saveA = saveQueue.run('a', async () => { events.push('save-a'); });
+  const saveC = saveQueue.run('c', async () => { events.push('save-c'); });
+  await tick();
+  await tick();
+  assert.deepEqual(events, ['save-c', 'first:start'], 'unrelated documents are not held back');
+  gate.resolve();
+  await Promise.all([first, second, saveA, saveC]);
+  assert.deepEqual(events.slice(2, 3), ['first:end']);
+  assert.deepEqual(events.slice(3).sort(), ['save-a', 'second']);
+  assert.equal(await saveQueue.runExclusive([], async () => 'no documents'), 'no documents');
+});
+
+test('a failing exclusive operation releases the lanes', async () => {
+  const saveQueue = createDocumentSaveQueue();
+  await assert.rejects(saveQueue.runExclusive(['a', 'b'], async () => { throw new Error('rename failed'); }), /rename failed/);
+  assert.equal((await saveQueue.run('a', async () => 'saved')).value, 'saved');
+  await tick();
+  assert.equal(saveQueue.isBusy('a'), false);
+  assert.equal(saveQueue.isBusy('b'), false);
+});

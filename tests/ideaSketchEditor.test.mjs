@@ -533,6 +533,8 @@ test('host registration lifecycle survives StrictMode replay and document switch
 test('saved editable documents autosave in both modes while Page-scoped Cameras remain inside IdeaSketch', () => {
   assert.match(source, /const autoSaveEnabled = Boolean\(document\.filePath\) && !readOnly && document\.status === "editable";/);
   assert.match(source, /useAutoSave\(\{\s*enabled: autoSaveEnabled,/);
+  assert.match(source, /revision: autoSaveVersion \+ document\.revision,/, 'document changes that bypass the canvas must also schedule an autosave');
+  assert.doesNotMatch(source, /onAutoSaveComplete|onSaveComplete/, 'the save flow decides whether an autosave saved the document');
   assert.doesNotMatch(source, /enabled: document\.mode === "workspace"/);
   assert.match(source, /<SlideCanvas/);
   assert.match(source, /<IdeaSketchNavigator/);

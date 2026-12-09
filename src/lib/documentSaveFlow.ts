@@ -1,6 +1,7 @@
 import type { DocumentModel, DocumentSession } from "../types.ts";
 import type { AppStoreAction } from "./appStoreReducer.ts";
 import type { DocumentSaveQueue } from "./documentSaveQueue.ts";
+import type { AutoSaveOutcome } from "./autoSaveAttempt.ts";
 import type { RecoveryDraftTracker } from "./recoveryDraftPolicy.ts";
 import { normalizeDocumentPath } from "./documentSession.ts";
 import { createRecoveryDraft, recoveryScopeForDocument, type RecoveryDraft, type RecoveryScope } from "./recovery.ts";
@@ -35,22 +36,39 @@ export interface DocumentSaveFlow {
    * flight leave the document dirty and resolve `false`.
    */
   saveDocument(document: DocumentSession, forceSaveAs?: boolean): Promise<boolean>;
-  /** Resolves `false` when the request was superseded and nothing was written. */
-  autoSave(sessionId: string, model: DocumentModel): Promise<boolean>;
-  completeAutoSave(sessionId: string): Promise<void>;
+  /**
+   * Autosave. Writes what the editor holds when the save's turn comes and
+   * settles it like a manual save. `model` is only the fallback for a
+   * document whose editor is no longer mounted.
+   */
+  autoSave(sessionId: string, model: DocumentModel): Promise<AutoSaveOutcome>;
   writeRecovery(sessionId: string, model: DocumentModel): Promise<void>;
   clearRecovery(document: DocumentSession): Promise<void>;
   /** Drops the per-document bookkeeping after a reload from disk or when the document closes. */
   forgetDocument(sessionId: string): void;
 }
 
+const SAVE_BLOCKING_STATUSES = ["external-change", "conflict", "missing", "read-only", "root-missing"];
+
+interface CompletedSave {
+  model: DocumentModel;
+  mode: DocumentSession["mode"];
+  filePath: string;
+}
+
 /**
  * The save and recovery-draft flow shared by manual save, Save As and
  * autosave. It is independent of React and of the desktop boundary so the
  * interleavings of saves, edits and drafts can be exercised directly.
+ *
+ * Invariant: the editor's newest content is on disk, or the document is
+ * dirty, or a recovery draft holds it. Every step that awaits therefore
+ * reads the document state, path and editor content again afterwards
+ * instead of trusting what it read before.
  */
 export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSaveFlow {
-  const pendingAutoSaveModified = new Map<string, string | undefined>();
+  // What the last successful save of each document wrote, and where.
+  const completedSaves = new Map<string, CompletedSave>();
 
   const clearRecovery = async (document: DocumentSession): Promise<void> => {
     // The draft is gone, so the same content must be writable again.
@@ -59,12 +77,13 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     if (scope) await host.deleteRecoveryDraft(scope).catch((error) => console.warn("Failed to clear recovery draft:", error));
   };
 
-  // Identical content is written once: editor models are immutable, so an
-  // unchanged object means unchanged content.
+  // Identical content is written once per draft location: editor models are
+  // immutable, so an unchanged object means unchanged content.
   const writeRecoveryFor = async (document: DocumentSession, model: DocumentModel): Promise<void> => {
     const scope = recoveryScopeForDocument(document, host.getWorkspace()?.root);
     if (!scope) return;
-    if (!host.recoveryDrafts.claim(document.id, model)) return;
+    const location = JSON.stringify(scope);
+    if (!host.recoveryDrafts.claim(document.id, model, location)) return;
     try {
       await host.writeRecoveryDraft(scope, createRecoveryDraft(document, model));
     } catch (error) {
@@ -82,21 +101,27 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     host.getSnapshot(sessionId) ?? host.getDocument(sessionId)?.model;
 
   /**
-   * Finishes a manual save that wrote `savedModel`. The user can keep editing
-   * while the write runs, so the document is marked saved and its draft is
-   * deleted only when the editor still holds exactly what was written.
-   * Otherwise the newer edits stay dirty and get a draft that matches the
-   * file now on disk; the next autosave or manual save persists them.
+   * Finishes a save, manual or automatic, that wrote `savedModel`. The user
+   * can keep editing while the write runs, so the document is marked saved
+   * and its draft is deleted only when the editor still holds exactly what
+   * was written. The comparison is by model identity, which does not depend
+   * on any editor's own change counters. Otherwise the newer content stays
+   * dirty and keeps its draft; the next save persists it.
    * No await may separate the comparison from the store update and the draft
    * delete request, or an edit could slip in between.
    */
-  const settleManualSave = async (
+  const settleSave = async (
     document: DocumentSession,
     savedModel: DocumentModel,
     sourceModified: string | undefined,
-    savedPath?: string,
+    options: { savedPath?: string; draftNewerContent: boolean },
   ): Promise<boolean> => {
+    const { savedPath } = options;
     const current = currentModel(document.id) ?? savedModel;
+    const saved: DocumentSession = savedPath === undefined
+      ? { ...document, sourceModified: sourceModified ?? document.sourceModified }
+      : { ...document, mode: "standalone", filePath: normalizeDocumentPath(savedPath), sourceModified };
+    completedSaves.set(document.id, { model: savedModel, mode: saved.mode, filePath: saved.filePath });
     if (savedPath !== undefined) {
       host.dispatch({ type: "UPDATE_DOCUMENT_PATH", sessionId: document.id, filePath: savedPath, mode: "standalone" });
     }
@@ -107,9 +132,9 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     }
     host.dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId: document.id, sourceModified });
     host.dispatch({ type: "MARK_DOCUMENT_DIRTY", sessionId: document.id });
-    const saved: DocumentSession = savedPath === undefined
-      ? { ...document, sourceModified: sourceModified ?? document.sourceModified }
-      : { ...document, mode: "standalone", filePath: normalizeDocumentPath(savedPath), sourceModified };
+    // An autosave leaves the existing draft alone: the editor's draft timer
+    // wrote one while the save was in flight, and the next autosave follows.
+    if (!options.draftNewerContent) return false;
     // A draft written before or during the save names the old path or the
     // replaced modification time and would not restore cleanly onto the
     // saved file. Write the newer content against what is on disk now.
@@ -129,23 +154,24 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     return false;
   };
 
-  const saveDocument = async (document: DocumentSession, forceSaveAs = false): Promise<boolean> => {
-    const initialModel = host.getSnapshot(document.id) ?? document.model;
-    if (!initialModel || document.status === "legacy-protected" || document.status === "unsupported") return false;
-    if (!forceSaveAs && ["external-change", "conflict", "missing", "read-only", "root-missing"].includes(document.status)) {
-      await host.notify("IdeaNote will not overwrite this file until the external change is resolved. Reload it or use Save As.", {
-        title: "Resolve File Change",
-        kind: "warning",
-      });
-      return false;
-    }
+  const saveDocument = async (requested: DocumentSession, forceSaveAs = false): Promise<boolean> => {
+    const sessionId = requested.id;
+    const isBlocked = (document: DocumentSession) => !forceSaveAs && SAVE_BLOCKING_STATUSES.includes(document.status);
     // Manual saves share the per-document queue with autosave so two writes
     // of one document never overlap.
-    const outcome = await host.saveQueue.run(document.id, async () => {
-      // Snapshot again after waiting so edits made during an earlier save
-      // are part of this one.
-      const model = host.getSnapshot(document.id) ?? initialModel;
+    const outcome = await host.saveQueue.run(sessionId, async (): Promise<boolean | "blocked"> => {
+      // `requested` is what the caller saw before this save waited for
+      // earlier ones. They may have given the document a path, renamed it or
+      // found an external change, so the state is read again here.
+      let document = host.getDocument(sessionId);
+      if (!document) return false;
+      const initialModel = host.getSnapshot(sessionId) ?? document.model;
+      if (!initialModel || document.status === "legacy-protected" || document.status === "unsupported") return false;
+      if (isBlocked(document)) return "blocked";
       const workspace = host.getWorkspace();
+      // Edits made while an earlier save, the inspection or the save dialog
+      // was pending belong to this save: snapshot right before writing.
+      const snapshot = () => host.getSnapshot(sessionId) ?? initialModel;
       try {
         host.setSaving(true);
         if (!forceSaveAs && document.mode === "workspace" && workspace?.readOnly) {
@@ -155,11 +181,20 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
           });
           return false;
         }
-        if (!forceSaveAs && document.filePath && !await host.inspectTarget(document)) return false;
+        if (!forceSaveAs && document.filePath) {
+          if (!await host.inspectTarget(document)) return false;
+          // The file watcher may have reported an external change while the
+          // inspection ran; that report also moves the document's recorded
+          // modification time, so the inspection alone would not notice.
+          document = host.getDocument(sessionId);
+          if (!document) return false;
+          if (isBlocked(document)) return "blocked";
+        }
         if (document.mode === "workspace" && workspace && document.filePath && !forceSaveAs) {
+          const model = snapshot();
           const result = await host.saveWorkspaceDocument(workspace.root, document.filePath, model);
-          host.saveQueue.recordOwnedWrite(document.id, result.sourceModified);
-          const settled = await settleManualSave(document, model, result.sourceModified);
+          host.saveQueue.recordOwnedWrite(sessionId, result.sourceModified);
+          const settled = await settleSave(document, model, result.sourceModified, { draftNewerContent: true });
           if (!result.metadataError) host.dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
           if (result.metadataError) {
             await host.notify(`The document was saved, but Workspace state could not be saved: ${result.metadataError}`, { title: "Workspace State Warning", kind: "warning" });
@@ -167,13 +202,14 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
           return settled;
         }
         let path = forceSaveAs ? "" : document.filePath;
-        if (!path) path = await host.chooseSavePath(document.displayName || "Untitled.is", model.type) ?? "";
+        if (!path) path = await host.chooseSavePath(document.displayName || "Untitled.is", initialModel.type) ?? "";
         if (!path) return false;
+        const model = snapshot();
         const inspection = await host.saveStandaloneDocument(document, model, path);
         // The record of an own write belongs to the path it was written to.
-        if (normalizeDocumentPath(path) !== document.filePath) host.saveQueue.forget(document.id);
-        host.saveQueue.recordOwnedWrite(document.id, inspection.modified);
-        const settled = await settleManualSave(document, model, inspection.modified ?? undefined, path);
+        if (normalizeDocumentPath(path) !== document.filePath) host.saveQueue.forget(sessionId);
+        host.saveQueue.recordOwnedWrite(sessionId, inspection.modified);
+        const settled = await settleSave(document, model, inspection.modified ?? undefined, { savedPath: path, draftNewerContent: true });
         try {
           await host.addRecentFile(path);
         } catch (error) {
@@ -187,9 +223,9 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
       } catch (cause) {
         // The save did not happen, so the draft is the only crash protection
         // for whatever the editor holds now.
-        const current = currentModel(document.id);
-        if (current && host.getDocument(document.id)?.isDirty) {
-          void writeRecovery(document.id, current).catch((error) => console.warn("Recovery draft could not be written after a failed save:", error));
+        const current = currentModel(sessionId);
+        if (current && host.getDocument(sessionId)?.isDirty) {
+          void writeRecovery(sessionId, current).catch((error) => console.warn("Recovery draft could not be written after a failed save:", error));
         }
         await host.notify(`Failed to save file: ${cause instanceof Error ? cause.message : String(cause)}`, { title: "Save Error", kind: "error" });
         return false;
@@ -197,67 +233,77 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
         host.setSaving(false);
       }
     });
-    return outcome.status === "completed" && outcome.value;
+    if (outcome.status !== "completed") return false;
+    if (outcome.value === "blocked") {
+      await host.notify("IdeaNote will not overwrite this file until the external change is resolved. Reload it or use Save As.", {
+        title: "Resolve File Change",
+        kind: "warning",
+      });
+      return false;
+    }
+    return outcome.value;
   };
 
-  const autoSave = async (sessionId: string, model: DocumentModel): Promise<boolean> => {
+  const autoSave = async (sessionId: string, model: DocumentModel): Promise<AutoSaveOutcome> => {
     // One save per document at a time. A request that is still waiting when a
     // newer one arrives is dropped, so slow saves do not pile up.
-    const outcome = await host.saveQueue.run(sessionId, async () => {
+    const outcome = await host.saveQueue.run(sessionId, async (): Promise<AutoSaveOutcome> => {
       // Read the state after waiting for the previous save, not the snapshot
       // from when the autosave timer fired.
-      const document = host.getDocument(sessionId);
-      const workspace = host.getWorkspace();
-      if (!document || !document.filePath || document.status !== "editable") {
-        throw new Error("Auto-save requires an editable document with a saved path");
-      }
-      if (document.readOnly || (document.mode === "workspace" && (!workspace || workspace.readOnly))) {
-        throw new Error("Auto-save paused because the file is not writable");
-      }
-      if (!await host.inspectTarget(document)) {
+      const assertWritable = (): { document: DocumentSession; workspace: ReturnType<DocumentSaveFlowHost["getWorkspace"]> } => {
+        const document = host.getDocument(sessionId);
+        const workspace = host.getWorkspace();
+        if (!document || !document.filePath || document.status !== "editable") {
+          throw new Error("Auto-save requires an editable document with a saved path");
+        }
+        if (document.readOnly || (document.mode === "workspace" && (!workspace || workspace.readOnly))) {
+          throw new Error("Auto-save paused because the file is not writable");
+        }
+        return { document, workspace };
+      };
+      if (!await host.inspectTarget(assertWritable().document)) {
         throw new Error("Auto-save paused because the file changed or is not writable");
+      }
+      // An external change reported while the inspection ran must stop the
+      // save just like one reported before it.
+      const { document, workspace } = assertWritable();
+      // Write what the editor holds now. The model handed over when the
+      // autosave timer fired may be older than what a manual save queued
+      // ahead of this one has already written.
+      const current = currentModel(sessionId) ?? model;
+      const completed = completedSaves.get(sessionId);
+      if (completed && completed.model === current && completed.mode === document.mode && completed.filePath === document.filePath) {
+        // The last save of this file wrote exactly this content and the
+        // inspection found the file untouched: nothing to write.
+        return await settleSave(document, current, undefined, { draftNewerContent: false }) ? "saved" : "unsaved-edits";
       }
       host.setSaving(true);
       try {
         let sourceModified: string | undefined;
         if (document.mode === "workspace") {
           if (!workspace) throw new Error("Auto-save requires an open Workspace");
-          const result = await host.saveWorkspaceDocument(workspace.root, document.filePath, model);
+          const result = await host.saveWorkspaceDocument(workspace.root, document.filePath, current);
           sourceModified = result.sourceModified;
           if (!result.metadataError) host.dispatch({ type: "MARK_WORKSPACE_METADATA_EXISTS" });
           if (result.metadataError) console.warn(`Workspace metadata was not updated: ${result.metadataError}`);
         } else {
-          const inspection = await host.saveStandaloneDocument(document, model);
+          const inspection = await host.saveStandaloneDocument(document, current);
           sourceModified = inspection.modified ?? undefined;
         }
         host.saveQueue.recordOwnedWrite(sessionId, sourceModified);
-        pendingAutoSaveModified.set(sessionId, sourceModified);
-        host.dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId, sourceModified });
+        return await settleSave(document, current, sourceModified, { draftNewerContent: false }) ? "saved" : "unsaved-edits";
       } finally {
         host.setSaving(false);
       }
     }, { coalescible: true });
-    return outcome.status === "completed";
-  };
-
-  const completeAutoSave = async (sessionId: string): Promise<void> => {
-    const document = host.getDocument(sessionId);
-    // The caller has just verified that no edit happened during the save;
-    // update the store before the first await so that stays true.
-    host.dispatch({
-      type: "MARK_DOCUMENT_SAVED",
-      sessionId,
-      sourceModified: pendingAutoSaveModified.get(sessionId),
-    });
-    pendingAutoSaveModified.delete(sessionId);
-    if (document) await clearRecovery(document);
+    return outcome.status === "completed" ? outcome.value : "superseded";
   };
 
   const forgetDocument = (sessionId: string): void => {
     host.saveQueue.forget(sessionId);
     host.recoveryDrafts.forget(sessionId);
-    pendingAutoSaveModified.delete(sessionId);
+    completedSaves.delete(sessionId);
   };
 
-  return { saveDocument, autoSave, completeAutoSave, writeRecovery, clearRecovery, forgetDocument };
+  return { saveDocument, autoSave, writeRecovery, clearRecovery, forgetDocument };
 }

@@ -9,8 +9,12 @@ export function isAutoSaveImminent(input: { autoSaveEnabled: boolean; autoSaveIn
 }
 
 export interface RecoveryDraftTracker {
-  /** Returns true when `model` has not been written as a draft yet and claims it. */
-  claim(sessionId: string, model: object): boolean;
+  /**
+   * Returns true when `model` has not been written as a draft at `location`
+   * yet and claims it. The location is the draft's storage scope: a renamed
+   * document needs a draft where a restart will look for it.
+   */
+  claim(sessionId: string, model: object, location?: string): boolean;
   /** Gives a claim back after a failed write so the next attempt retries it. */
   release(sessionId: string, model: object): void;
   /** Forgets the document's claim once its draft was deleted, so the same content can be written again. */
@@ -20,18 +24,19 @@ export interface RecoveryDraftTracker {
 /**
  * Deduplicates recovery drafts by document-model identity. Editor models are
  * immutable, so an unchanged object means unchanged content and a second
- * draft would rewrite the same bytes.
+ * draft at the same location would rewrite the same bytes.
  */
 export function createRecoveryDraftTracker(): RecoveryDraftTracker {
-  const written = new Map<string, object>();
+  const written = new Map<string, { model: object; location: string }>();
   return {
-    claim(sessionId, model) {
-      if (written.get(sessionId) === model) return false;
-      written.set(sessionId, model);
+    claim(sessionId, model, location = "") {
+      const previous = written.get(sessionId);
+      if (previous?.model === model && previous.location === location) return false;
+      written.set(sessionId, { model, location });
       return true;
     },
     release(sessionId, model) {
-      if (written.get(sessionId) === model) written.delete(sessionId);
+      if (written.get(sessionId)?.model === model) written.delete(sessionId);
     },
     forget(sessionId) {
       written.delete(sessionId);

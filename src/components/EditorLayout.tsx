@@ -400,13 +400,29 @@ export function EditorLayout({
     return result.value;
   }, [dispatch, refreshTree, state.workspace]);
 
+  // Renaming, moving or trashing a file must not overtake a save of it that
+  // has read the old path but not reached the disk yet, or that save would
+  // create the file again at the old path. The operation therefore waits for
+  // the saves of every open document it affects and holds them back until
+  // the store knows the new path. The tree refresh inside gives the store
+  // update time to reach `latestDocuments` before the next save reads it.
+  const withWorkspaceEntrySavesSettled = useCallback(<T,>(path: string, operation: () => Promise<T>): Promise<T> => {
+    const affected = latestDocuments.current
+      .filter((document) => document.mode === "workspace" && (document.filePath === path || document.filePath.startsWith(`${path}/`)))
+      .map((document) => document.id);
+    return saveQueue.runExclusive(affected, operation);
+  }, [saveQueue]);
+
   const handleRename = useCallback(async (path: string, newName: string) => {
     if (!state.workspace) return;
-    const renamed = await renameWorkspaceEntry(state.workspace.root, path, newName);
-    dispatch({ type: "REMAP_WORKSPACE_PATH", fromPath: path, toPath: renamed.path });
-    dispatch({ type: "SELECT_WORKSPACE_PATH", path: renamed.path });
-    await refreshTree();
-  }, [dispatch, refreshTree, state.workspace]);
+    const root = state.workspace.root;
+    await withWorkspaceEntrySavesSettled(path, async () => {
+      const renamed = await renameWorkspaceEntry(root, path, newName);
+      dispatch({ type: "REMAP_WORKSPACE_PATH", fromPath: path, toPath: renamed.path });
+      dispatch({ type: "SELECT_WORKSPACE_PATH", path: renamed.path });
+      await refreshTree();
+    });
+  }, [dispatch, refreshTree, state.workspace, withWorkspaceEntrySavesSettled]);
 
   const handleMove = useCallback(async (request: WorkspaceDropRequest) => {
     if (!state.workspace) return;
@@ -414,34 +430,40 @@ export function EditorLayout({
     if (!projection.changed) return;
     try {
       if (workspaceParentPath(request.sourcePath) === projection.destinationParentPath) return;
-      const moved = await moveWorkspaceEntry(
-        state.workspace.root,
-        request.sourcePath,
-        projection.destinationParentPath,
-      );
-      if (moved.path !== projection.movedPath) {
-        throw new Error("Workspace move returned an unexpected destination");
-      }
-      if (request.sourcePath !== projection.movedPath) {
-        dispatch({ type: "REMAP_WORKSPACE_PATH", fromPath: request.sourcePath, toPath: projection.movedPath });
-      }
-      dispatch({ type: "SELECT_WORKSPACE_PATH", path: projection.movedPath });
-      await refreshTree();
+      const root = state.workspace.root;
+      await withWorkspaceEntrySavesSettled(request.sourcePath, async () => {
+        const moved = await moveWorkspaceEntry(
+          root,
+          request.sourcePath,
+          projection.destinationParentPath,
+        );
+        if (moved.path !== projection.movedPath) {
+          throw new Error("Workspace move returned an unexpected destination");
+        }
+        if (request.sourcePath !== projection.movedPath) {
+          dispatch({ type: "REMAP_WORKSPACE_PATH", fromPath: request.sourcePath, toPath: projection.movedPath });
+        }
+        dispatch({ type: "SELECT_WORKSPACE_PATH", path: projection.movedPath });
+        await refreshTree();
+      });
     } catch (cause) {
       await message(`Failed to move Workspace entry: ${cause instanceof Error ? cause.message : String(cause)}`, {
         title: "Workspace Move Error",
         kind: "error",
       });
     }
-  }, [dispatch, refreshTree, state.workspace]);
+  }, [dispatch, refreshTree, state.workspace, withWorkspaceEntrySavesSettled]);
 
   const handleTrash = useCallback(async (path: string) => {
     if (!state.workspace) return;
-    await trashWorkspaceEntry(state.workspace.root, path);
-    state.documents.filter((document) => document.mode === "workspace" && (document.filePath === path || document.filePath.startsWith(`${path}/`)))
-      .forEach((document) => dispatch({ type: "SET_DOCUMENT_STATUS", sessionId: document.id, status: "missing", message: "The file was moved to Trash." }));
-    await refreshTree();
-  }, [dispatch, refreshTree, state.documents, state.workspace]);
+    const root = state.workspace.root;
+    await withWorkspaceEntrySavesSettled(path, async () => {
+      await trashWorkspaceEntry(root, path);
+      latestDocuments.current.filter((document) => document.mode === "workspace" && (document.filePath === path || document.filePath.startsWith(`${path}/`)))
+        .forEach((document) => dispatch({ type: "SET_DOCUMENT_STATUS", sessionId: document.id, status: "missing", message: "The file was moved to Trash." }));
+      await refreshTree();
+    });
+  }, [dispatch, refreshTree, state.workspace, withWorkspaceEntrySavesSettled]);
 
   const inspectDocumentTarget = useCallback(async (document: DocumentSession): Promise<boolean> => {
     if (!document.filePath) return true;
@@ -583,7 +605,6 @@ export function EditorLayout({
   const {
     saveDocument,
     autoSave: handleAutoSave,
-    completeAutoSave: handleAutoSaveComplete,
     writeRecovery: handleWriteRecovery,
     clearRecovery: clearRecoveryForDocument,
   } = saveFlow;
@@ -899,26 +920,34 @@ export function EditorLayout({
   const handleRenameWorkspaceRoot = useCallback(async (root: string, newName: string) => {
     try {
       const active = state.workspace?.root === root;
-      if (active) await stopWorkspaceWatcher().catch(() => undefined);
-      const result = await renameWorkspaceRoot(root, newName);
-      if (active) {
-        const workspace = await openWorkspace(result.path);
-        dispatch({ type: "REPLACE_WORKSPACE", workspace });
-      }
+      // Saves of the open Workspace documents address them through the root,
+      // so they settle first and wait until the store knows the new root.
+      const openWorkspaceDocuments = active
+        ? latestDocuments.current.filter((document) => document.mode === "workspace").map((document) => document.id)
+        : [];
+      const result = await saveQueue.runExclusive(openWorkspaceDocuments, async () => {
+        if (active) await stopWorkspaceWatcher().catch(() => undefined);
+        const renamed = await renameWorkspaceRoot(root, newName);
+        if (active) {
+          const workspace = await openWorkspace(renamed.path);
+          dispatch({ type: "REPLACE_WORKSPACE", workspace });
+        }
+        await refreshNavigation();
+        return renamed;
+      });
       if (result.metadataError) {
         await message(`The Workspace was renamed, but its navigation entry could not be updated: ${result.metadataError}`, {
           title: "Workspace Renamed",
           kind: "warning",
         });
       }
-      await refreshNavigation();
     } catch (error) {
       await message(`The Workspace could not be renamed: ${error instanceof Error ? error.message : String(error)}`, {
         title: "Rename Error",
         kind: "error",
       });
     }
-  }, [dispatch, refreshNavigation, state.workspace?.root]);
+  }, [dispatch, refreshNavigation, saveQueue, state.workspace?.root]);
 
   const handleRemoveWorkspace = useCallback(async (root: string) => {
     const confirmed = await ask("Remove this Workspace from the navigation? Files will remain on disk.", {
@@ -943,30 +972,35 @@ export function EditorLayout({
 
   const handleRenameRecent = useCallback(async (path: string, newName: string) => {
     try {
-      const result = await renameStandalonePath(path, newName);
-      const openDocument = state.documents.find((document) => document.mode === "standalone" && document.filePath === path);
-      if (openDocument) {
-        dispatch({
-          type: "UPDATE_DOCUMENT_PATH",
-          sessionId: openDocument.id,
-          filePath: result.path,
-          displayName: result.path.replace(/\\/g, "/").split("/").pop(),
-        });
-      }
+      // Same ordering rule as a Workspace rename: wait for the saves of the
+      // open document and hold them until the store knows the new path.
+      const openDocument = latestDocuments.current.find((document) => document.mode === "standalone" && document.filePath === path);
+      const result = await saveQueue.runExclusive(openDocument ? [openDocument.id] : [], async () => {
+        const renamed = await renameStandalonePath(path, newName);
+        if (openDocument) {
+          dispatch({
+            type: "UPDATE_DOCUMENT_PATH",
+            sessionId: openDocument.id,
+            filePath: renamed.path,
+            displayName: renamed.path.replace(/\\/g, "/").split("/").pop(),
+          });
+        }
+        await refreshNavigation();
+        return renamed;
+      });
       if (result.metadataError) {
         await message(`The file was renamed, but Recents could not be updated: ${result.metadataError}`, {
           title: "File Renamed",
           kind: "warning",
         });
       }
-      await refreshNavigation();
     } catch (error) {
       await message(`The file could not be renamed: ${error instanceof Error ? error.message : String(error)}`, {
         title: "Rename Error",
         kind: "error",
       });
     }
-  }, [dispatch, refreshNavigation, state.documents]);
+  }, [dispatch, refreshNavigation, saveQueue]);
 
   const handleRemoveRecent = useCallback(async (path: string) => {
     try {
@@ -1392,7 +1426,6 @@ export function EditorLayout({
                   }),
                   onRegisterSnapshot: handleRegisterSnapshot,
                   onAutoSave: handleAutoSave,
-                  onAutoSaveComplete: (sessionId) => void handleAutoSaveComplete(sessionId),
                   onWriteRecovery: handleWriteRecovery,
                   isSaveInFlight: saveQueue.isBusy,
                   onStartPresentation: handleStartPresentation,

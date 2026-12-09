@@ -58,3 +58,13 @@ test('forgetting a document lets the same content be written again after its dra
   tracker.forget('other');
   assert.equal(tracker.claim('s', model), false);
 });
+
+test('the same content is written again when the draft location changes', () => {
+  const tracker = createRecoveryDraftTracker();
+  const model = { pages: [] };
+  assert.equal(tracker.claim('s', model, 'old/path'), true);
+  assert.equal(tracker.claim('s', model, 'old/path'), false);
+  // A renamed document: a restart looks for the draft under the new path.
+  assert.equal(tracker.claim('s', model, 'new/path'), true);
+  assert.equal(tracker.claim('s', model, 'new/path'), false);
+});

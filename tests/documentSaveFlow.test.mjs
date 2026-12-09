@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { appStoreReducer, createInitialAppState, prepareDocumentSession } from '../src/lib/appStoreReducer.ts';
-import { runAutoSaveAttempt } from '../src/lib/autoSaveAttempt.ts';
-import { buildAutoSaveTriggerKey } from '../src/lib/autoSaveSignature.ts';
+import { runAutoSaveAttempt, shouldRetryAutoSave } from '../src/lib/autoSaveAttempt.ts';
 import { createDocumentSaveFlow } from '../src/lib/documentSaveFlow.ts';
 import { createDocumentSaveQueue } from '../src/lib/documentSaveQueue.ts';
 import { classifySaveTargetInspection } from '../src/lib/externalFileChanges.ts';
@@ -35,8 +34,11 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   const log = [];
   const notices = [];
   const saveGates = [];
+  const inspectionGates = [];
+  const dialogGates = [];
   let failNextSave;
   let chosenPath = '/docs/saved.is';
+  let saveDialogs = 0;
   let savesRunning = 0;
 
   const initialModel = { type: 'ideasketch', label: 'M0' };
@@ -59,12 +61,21 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   });
   const document = () => state.documents.find((candidate) => candidate.id === id);
 
-  // Stands in for the mounted editor: an immutable model that is replaced on
-  // every edit, exactly like the IdeaSketch and Markdown editors.
+  // Stands in for the mounted IdeaSketch editor: an immutable model that is
+  // replaced on every change. A canvas edit bumps the editor session's edit
+  // version; a structural change (agent reorder-page or delete-page of a
+  // Page that is not active) replaces the document object and reaches the
+  // store, but bumps no editor counter. The save flow must not depend on
+  // such counters, so it is never given them.
   const editor = { model: initialModel, editVersion: 0 };
   const edit = (label) => {
     editor.model = { type: 'ideasketch', label };
     editor.editVersion += 1;
+    dispatch({ type: 'UPDATE_DOCUMENT_MODEL', sessionId: id, model: editor.model });
+    return editor.model;
+  };
+  const restructure = (label) => {
+    editor.model = { type: 'ideasketch', label };
     dispatch({ type: 'UPDATE_DOCUMENT_MODEL', sessionId: id, model: editor.model });
     return editor.model;
   };
@@ -101,6 +112,8 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
     setSaving: () => {},
     // Same decision as EditorLayout.inspectDocumentTarget.
     inspectTarget: async (target) => {
+      const gate = inspectionGates.shift();
+      if (gate) await gate.promise;
       const entry = disk.get(fullPath(target.filePath, target.mode));
       const inspection = { exists: Boolean(entry), modified: entry?.modified ?? null, readOnly: false };
       const decision = classifySaveTargetInspection(document() ?? target, inspection, saveQueue.ownedWrite(target.id));
@@ -113,7 +126,12 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
     },
     saveWorkspaceDocument: async (root, documentPath, model) => ({ sourceModified: await write(`${root}/${documentPath}`, model) }),
     saveStandaloneDocument: async (target, model, targetPath = target.filePath) => ({ modified: await write(targetPath, model) }),
-    chooseSavePath: async () => chosenPath,
+    chooseSavePath: async () => {
+      saveDialogs += 1;
+      const gate = dialogGates.shift();
+      if (gate) await gate.promise;
+      return chosenPath;
+    },
     writeRecoveryDraft: async (scope, draft) => {
       log.push(`draft:write:${draft.model.label}`);
       drafts.set(JSON.stringify(scope), draft);
@@ -140,34 +158,56 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
     })) return;
     await writeRecoveryDraftNow();
   };
-  const triggerKey = () => buildAutoSaveTriggerKey({
-    enabled: autoSaveEnabled(), sessionId: id, filePath: document().filePath, revision: document().revision, isDirty: document().isDirty, debounceMs: 2000,
-  });
-  const fireAutoSaveTimer = () => {
-    if (!autoSaveEnabled() || !document().isDirty) return Promise.resolve();
-    const scheduledKey = triggerKey();
-    // The hook does not await onSaveComplete; settle it before asserting.
-    return runAutoSaveAttempt(() => ({
+  // One run of useAutoSave's timer. Resolves with the outcome the hook uses
+  // to decide whether to schedule another run.
+  const fireAutoSaveTimer = async () => {
+    if (!autoSaveEnabled() || !document().isDirty) return 'idle';
+    const outcome = await runAutoSaveAttempt(() => ({
       getModel: () => editor.model,
-      getEditVersion: () => editor.editVersion,
       onSave: async (model) => {
         autoSavesInFlight += 1;
         try {
-          const saved = await flow.autoSave(id, model);
-          if (saved === false) await writeRecoveryDraftNow();
-          return saved;
+          const result = await flow.autoSave(id, model);
+          if (result === 'superseded') await writeRecoveryDraftNow();
+          return result;
         } finally {
           autoSavesInFlight -= 1;
         }
       },
-      onSaveComplete: () => flow.completeAutoSave(id),
       onSaveError: () => { void writeRecoveryDraftNow(); },
-    }), () => triggerKey() === scheduledKey).then(tick);
+    }));
+    await tick();
+    return outcome;
+  };
+
+  // Same shape as EditorLayout.handleRename / handleRenameRecent: the rename
+  // waits for the document's saves and holds them until the store knows the
+  // new path. `to` is Workspace-relative for a Workspace document.
+  const rename = (to) => saveQueue.runExclusive([id], async () => {
+    const fromPath = document().filePath;
+    log.push(`rename:${fromPath}->${to}`);
+    disk.set(fullPath(to), disk.get(fullPath(fromPath)));
+    disk.delete(fullPath(fromPath));
+    if (mode === 'workspace') dispatch({ type: 'REMAP_WORKSPACE_PATH', fromPath, toPath: to });
+    else dispatch({ type: 'UPDATE_DOCUMENT_PATH', sessionId: id, filePath: to });
+  });
+
+  // The file watcher or the standalone poll noticing a foreign write.
+  const reportExternalChange = (label) => {
+    const target = fullPath(document().filePath);
+    disk.set(target, { model: { type: 'ideasketch', label }, modified: `x${++clock}` });
+    const entry = disk.get(target);
+    dispatch({ type: 'APPLY_DOCUMENT_INSPECTION', sessionId: id, inspection: { exists: true, modified: entry.modified, readOnly: false } });
   };
 
   return {
-    id, flow, saveQueue, disk, drafts, log, notices, document, edit, editor, fireDraftTimer, fireAutoSaveTimer, fullPath,
+    id, flow, saveQueue, dispatch, disk, drafts, log, notices, document, edit, restructure, editor, fireDraftTimer, fireAutoSaveTimer, fullPath,
+    rename, reportExternalChange,
+    saveDialogs: () => saveDialogs,
+    saveStarts: () => log.filter((entry) => entry.startsWith('save:start:')).map((entry) => entry.slice('save:start:'.length)),
     holdNextSave: () => { const gate = deferred(); saveGates.push(gate); return gate; },
+    holdNextInspection: () => { const gate = deferred(); inspectionGates.push(gate); return gate; },
+    holdNextSaveDialog: () => { const gate = deferred(); dialogGates.push(gate); return gate; },
     failNextSave: (error) => { failNextSave = error; },
     choosePath: (next) => { chosenPath = next; },
     replaceOnDisk: (target, label) => disk.set(target, { model: { type: 'ideasketch', label }, modified: `x${++clock}` }),
@@ -419,4 +459,248 @@ test('own-write records do not outlive Save As, reload, or a closed document', a
   const before = h.log.length;
   await h.flow.writeRecovery(h.id, m3);
   assert.deepEqual(h.log.slice(before), ['draft:write:M3'], 'draft deduplication is reset together with the document');
+});
+
+// The newest editor content must always be on disk, or the document must be
+// dirty, or a recovery draft must hold it.
+function assertNothingLost(h, target) {
+  const newest = h.editor.model;
+  const onDisk = h.disk.get(target)?.model === newest;
+  const inDraft = [...h.drafts.values()].some((draft) => draft.model === newest);
+  assert.equal(onDisk || h.document().isDirty || inDraft, true,
+    `newest content ${newest.label} is neither on disk (${h.disk.get(target)?.model.label}), nor dirty, nor in a draft (${h.draftLabels()})`);
+}
+
+test('a queued autosave never writes older content over a later manual save', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const a1 = h.fireAutoSaveTimer();             // A1 is writing M1 slowly
+  await tick();
+  const s2 = h.flow.saveDocument(h.document()); // Cmd+S while A1 runs: queued
+  h.edit('M3');
+  const a3 = h.fireAutoSaveTimer();             // A3 is queued behind S2, fired with M3
+  const m4 = h.edit('M4');                      // edit before S2 starts
+  gate.resolve();
+  await Promise.all([a1, s2, a3]);
+  await tick();
+
+  assert.equal(h.saveStarts().includes('M3'), false, `no save may write content older than what is on disk: ${h.log.join(' | ')}`);
+  assert.equal(h.disk.get('/docs/a.is').model, m4);
+  assert.equal(h.document().isDirty, false);
+  assertNothingLost(h, '/docs/a.is');
+  assert.deepEqual(h.saveStarts(), ['M1', 'M4'], 'content the manual save already wrote is not written a second time');
+  assert.equal(h.document().sourceModified, h.disk.get('/docs/a.is').modified);
+});
+
+test('a document change that bumps no edit version during an autosave is not marked saved', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const autoSaving = h.fireAutoSaveTimer();     // autosave is writing M1
+  await tick();
+  const m2 = h.restructure('M2-reordered');     // agent reorder-page: new document, same versions
+  await h.fireDraftTimer();
+  assert.deepEqual(h.draftLabels(), ['M2-reordered'], 'a save in flight means the draft timer protects the change');
+  gate.resolve();
+  const outcome = await autoSaving;
+  await tick();
+
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'M1');
+  assert.equal(h.document().isDirty, true, 'content that is not on disk must not be marked saved');
+  assert.equal(h.onlyDraft().model, m2, 'the draft of the newer content must survive the autosave');
+  assertNothingLost(h, '/docs/a.is');
+
+  // The outcome tells the autosave hook to schedule the follow-up run, even
+  // for an editor whose autosave trigger did not notice the change.
+  assert.equal(outcome, 'unsaved-edits');
+  assert.equal(shouldRetryAutoSave(outcome), true);
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.disk.get('/docs/a.is').model, m2);
+  assert.equal(h.document().isDirty, false);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+test('an autosave writes what the editor holds when its turn comes, not what its timer captured', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const first = h.fireAutoSaveTimer();          // writing M1
+  await tick();
+  h.edit('M2');
+  const second = h.fireAutoSaveTimer();         // queued, fired with M2
+  const m3 = h.restructure('M3-reordered');     // changes the document while it waits
+  gate.resolve();
+  assert.equal(await first, 'unsaved-edits');
+  assert.equal(await second, 'saved');
+
+  assert.deepEqual(h.saveStarts(), ['M1', 'M3-reordered']);
+  assert.equal(h.disk.get('/docs/a.is').model, m3);
+  assert.equal(h.document().isDirty, false);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+test('pressing save again during the first save of an untitled document saves in place without a second dialog', async () => {
+  const h = createHarness({ path: '' });
+  h.edit('M1');
+  const untitled = h.document();
+  const gate = h.holdNextSave();
+  const first = h.flow.saveDocument(untitled);
+  await tick();
+  const m2 = h.edit('M2');
+  const second = h.flow.saveDocument(untitled);  // the caller still sees a document without a path
+  gate.resolve();
+  assert.equal(await first, false);
+  assert.equal(await second, true);
+
+  assert.equal(h.saveDialogs(), 1, 'the second save must use the path the first one chose');
+  assert.equal(h.disk.get('/docs/saved.is').model, m2);
+  assert.equal(h.document().isDirty, false);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+test('an external change reported while a manual save inspects the file is not overwritten', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const inspection = h.holdNextInspection();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  // The report also moves the document's recorded modification time to the
+  // foreign one, so the inspection result alone would allow the write.
+  h.reportExternalChange('EXTERNAL');
+  assert.equal(h.document().status, 'conflict');
+  inspection.resolve();
+  assert.equal(await saving, false);
+  assert.deepEqual(h.saveStarts(), []);
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'EXTERNAL');
+  assert.equal(h.notices.at(-1).title, 'Resolve File Change');
+  assert.equal(h.document().isDirty, true);
+});
+
+test('a save that waited behind another one uses the status the document has when its turn comes', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const autoSaving = h.fireAutoSaveTimer();     // writing M1
+  await tick();
+  const editable = h.document();
+  h.edit('M2');
+  const saving = h.flow.saveDocument(editable);  // queued while the document is editable
+  h.dispatch({ type: 'SET_DOCUMENT_STATUS', sessionId: h.id, status: 'conflict', message: 'changed on disk' });
+  gate.resolve();
+  await autoSaving;
+  assert.equal(await saving, false);
+  assert.deepEqual(h.saveStarts(), ['M1'], 'the queued save must not write once the document is in conflict');
+  assert.equal(h.notices.at(-1).title, 'Resolve File Change');
+  assert.equal(h.document().isDirty, true);
+});
+
+test('an external change reported while an autosave inspects the file stops that autosave', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  const m1 = h.edit('M1');
+  const inspection = h.holdNextInspection();
+  const autoSaving = h.fireAutoSaveTimer();
+  await tick();
+  h.reportExternalChange('EXTERNAL');
+  inspection.resolve();
+  assert.equal(await autoSaving, 'failed');
+  await tick();
+  assert.deepEqual(h.saveStarts(), []);
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'EXTERNAL');
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(h.onlyDraft().model, m1);
+});
+
+test('edits made while the save dialog is open are part of the first save', async () => {
+  const h = createHarness({ path: '' });
+  h.edit('M1');
+  const dialog = h.holdNextSaveDialog();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  const m2 = h.edit('M2');
+  dialog.resolve();
+  assert.equal(await saving, true);
+  assert.deepEqual(h.saveStarts(), ['M2']);
+  assert.equal(h.disk.get('/docs/saved.is').model, m2);
+  assert.equal(h.document().isDirty, false);
+});
+
+test('a rename waits for the save in flight and later saves go to the new path', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const first = h.fireAutoSaveTimer();          // has read /docs/a.is and is writing
+  await tick();
+  const renaming = h.rename('/docs/b.is');
+  const m2 = h.edit('M2');
+  const second = h.fireAutoSaveTimer();         // waits behind the rename
+  await tick();
+  assert.equal(h.disk.has('/docs/b.is'), false, 'the rename must not overtake the save');
+  gate.resolve();
+  await Promise.all([first, renaming]);
+  assert.equal(await second, 'saved');
+
+  assert.deepEqual(h.log.filter((entry) => !entry.startsWith('draft:')), [
+    'save:start:M1', 'save:end:M1', 'rename:/docs/a.is->/docs/b.is', 'save:start:M2', 'save:end:M2',
+  ]);
+  assert.equal(h.disk.has('/docs/a.is'), false, 'no save may create the file again at the old path');
+  assert.equal(h.disk.get('/docs/b.is').model, m2);
+  assert.equal(h.document().filePath, '/docs/b.is');
+  assert.equal(h.document().isDirty, false);
+  assert.equal(h.document().status, 'editable');
+});
+
+test('a renamed Workspace document gets its recovery draft at the new location', async () => {
+  const h = createHarness({ path: 'notes/a.is', mode: 'workspace', status: 'conflict' });
+  const m1 = h.edit('M1');
+  await h.fireDraftTimer();
+  await h.rename('notes/b.is');
+  assert.equal(h.document().status, 'conflict');
+  await h.fireDraftTimer();
+  const renamed = h.drafts.get(JSON.stringify({ mode: 'workspace', root: '/ws', path: 'notes/b.is' }));
+  assert.equal(renamed?.model, m1, 'a restart looks for the draft under the new path');
+  assert.equal(classifyRecoveryDraft(renamed, h.document()), 'current');
+});
+
+test('an autosave superseded by a save that wrote nothing is retried', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const first = h.fireAutoSaveTimer();
+  await tick();
+  const m2 = h.edit('M2');
+  const second = h.fireAutoSaveTimer();          // waiting
+  h.choosePath(null);                            // the user cancels the Save As dialog
+  const saveAs = h.flow.saveDocument(h.document(), true);
+  gate.resolve();
+  await first;
+  assert.equal(await saveAs, false);
+  const outcome = await second;
+  assert.equal(outcome, 'superseded');
+  assert.equal(h.document().isDirty, true);
+  assert.equal(h.onlyDraft().model, m2, 'a superseded autosave leaves a draft');
+  assert.equal(shouldRetryAutoSave(outcome), true);
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.disk.get('/docs/a.is').model, m2);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+test('a save whose document was closed while it waited writes nothing', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const first = h.fireAutoSaveTimer();
+  await tick();
+  h.edit('M2');
+  const saving = h.flow.saveDocument(h.document());
+  h.dispatch({ type: 'CLOSE_DOCUMENT', sessionId: h.id });
+  gate.resolve();
+  await first;
+  assert.equal(await saving, false);
+  assert.deepEqual(h.saveStarts(), ['M1']);
+});
+
+test('a failed autosave is not retried by the hook', () => {
+  assert.equal(shouldRetryAutoSave('failed'), false);
+  assert.equal(shouldRetryAutoSave('saved'), false);
 });

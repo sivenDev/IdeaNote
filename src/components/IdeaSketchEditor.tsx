@@ -5,6 +5,7 @@ import { PanelLeft, PanelLeftClose } from "lucide-react";
 import type { DocumentModel, DocumentSession, IdeaSketchDocument, IdeaSketchPage } from "../types";
 import { useEditorSession } from "../hooks/useEditorSession";
 import { useAutoSave } from "../hooks/useAutoSave";
+import type { AutoSaveOutcome } from "../lib/autoSaveAttempt";
 import { isAutoSaveImminent } from "../lib/recoveryDraftPolicy";
 import { useSettings } from "../hooks/useSettings";
 import {
@@ -99,8 +100,7 @@ interface IdeaSketchEditorProps {
   onDirty: (sessionId: string) => void;
   onEditorStateChange: (sessionId: string, activePageId: string) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => IdeaSketchDocument) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<boolean | void>;
-  onAutoSaveComplete: (sessionId: string) => void;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<AutoSaveOutcome>;
   onWriteRecovery: (sessionId: string, model: IdeaSketchDocument) => Promise<void>;
   isSaveInFlight: (sessionId: string) => boolean;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;
@@ -116,7 +116,6 @@ export function IdeaSketchEditor({
   onEditorStateChange,
   onRegisterSnapshot,
   onAutoSave,
-  onAutoSaveComplete,
   onWriteRecovery,
   isSaveInFlight,
   onStartPresentation,
@@ -527,23 +526,24 @@ export function IdeaSketchEditor({
     enabled: autoSaveEnabled,
     sessionId: document.id,
     filePath: document.filePath,
-    revision: autoSaveVersion,
+    // Canvas edits move the editor session's version; document changes that
+    // bypass the canvas (reordering or deleting a Page that is not active)
+    // only move the store revision. Either one must schedule an autosave.
+    revision: autoSaveVersion + document.revision,
     isDirty: document.isDirty || hasPendingCommit,
     getModel: flushAndGetDocument,
-    getEditVersion,
     onSave: async (model) => {
       autoSavesInFlightRef.current += 1;
       try {
-        const saved = await onAutoSave(document.id, model);
+        const outcome = await onAutoSave(document.id, model);
         // Superseded by a newer save request that may still fail: keep the
         // edit protected. Identical content is not written twice.
-        if (saved === false && !readOnly) writeRecoveryDraftNow();
-        return saved;
+        if (outcome === "superseded" && !readOnly) writeRecoveryDraftNow();
+        return outcome;
       } finally {
         autoSavesInFlightRef.current -= 1;
       }
     },
-    onSaveComplete: () => onAutoSaveComplete(document.id),
     onSaveError: (error) => {
       console.error(`Auto-save failed for ${document.displayName ?? document.filePath}:`, error);
       // The save did not happen, so the draft is the only crash protection.
