@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DocumentModel } from "../types";
 import { buildAutoSaveTriggerKey } from "../lib/autoSaveSignature";
+import { runAutoSaveAttempt, shouldRetryAutoSave, type AutoSaveOutcome } from "../lib/autoSaveAttempt";
 
 interface UseAutoSaveOptions {
   enabled: boolean;
@@ -9,9 +10,8 @@ interface UseAutoSaveOptions {
   revision: number;
   isDirty: boolean;
   getModel: () => DocumentModel;
-  getEditVersion: () => number;
-  onSave: (model: DocumentModel) => Promise<void>;
-  onSaveComplete: () => void;
+  /** Persists the document and reports whether it is saved now. */
+  onSave: (model: DocumentModel) => Promise<AutoSaveOutcome>;
   onSaveError: (error: Error) => void;
   debounceMs?: number;
 }
@@ -23,33 +23,27 @@ export function useAutoSave({
   revision,
   isDirty,
   getModel,
-  getEditVersion,
   onSave,
-  onSaveComplete,
   onSaveError,
   debounceMs = 2000,
 }: UseAutoSaveOptions) {
-  const callbacksRef = useRef({ getModel, getEditVersion, onSave, onSaveComplete, onSaveError });
-  callbacksRef.current = { getModel, getEditVersion, onSave, onSaveComplete, onSaveError };
+  const callbacksRef = useRef({ getModel, onSave, onSaveError });
+  callbacksRef.current = { getModel, onSave, onSaveError };
   const triggerKey = buildAutoSaveTriggerKey({ enabled, sessionId, filePath, revision, isDirty, debounceMs });
-  const triggerKeyRef = useRef(triggerKey);
-  triggerKeyRef.current = triggerKey;
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     if (!enabled || !filePath || !isDirty) return;
-    const scheduledKey = triggerKey;
-    const timeout = window.setTimeout(async () => {
-      try {
-        const editVersion = callbacksRef.current.getEditVersion();
-        await callbacksRef.current.onSave(callbacksRef.current.getModel());
-        if (
-          triggerKeyRef.current === scheduledKey
-          && callbacksRef.current.getEditVersion() === editVersion
-        ) callbacksRef.current.onSaveComplete();
-      } catch (cause) {
-        callbacksRef.current.onSaveError(cause instanceof Error ? cause : new Error(String(cause)));
-      }
+    let rescheduled = false;
+    const timeout = window.setTimeout(() => {
+      void runAutoSaveAttempt(() => callbacksRef.current).then((outcome) => {
+        // A newer timer already covers the document when this effect re-ran.
+        if (!rescheduled && shouldRetryAutoSave(outcome)) setRetry((value) => value + 1);
+      });
     }, debounceMs);
-    return () => window.clearTimeout(timeout);
-  }, [debounceMs, enabled, filePath, isDirty, triggerKey]);
+    return () => {
+      rescheduled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [debounceMs, enabled, filePath, isDirty, retry, triggerKey]);
 }

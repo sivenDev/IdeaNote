@@ -18,6 +18,7 @@ import type {
   MarkdownViewMode,
 } from "../types";
 import { useAutoSave } from "../hooks/useAutoSave";
+import type { AutoSaveOutcome } from "../lib/autoSaveAttempt";
 import { useCodeMirrorEditor } from "../hooks/useCodeMirrorEditor";
 import { useSettings } from "../hooks/useSettings";
 import { normalizeMarkdownLineEndings, updateMarkdownText } from "../lib/markdownDocument";
@@ -39,8 +40,7 @@ interface MarkdownEditorProps {
   onModelChange: (sessionId: string, model: MarkdownDocument) => void;
   onEditorStateChange: (sessionId: string, editorState: MarkdownEditorState) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => DocumentModel) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<void>;
-  onAutoSaveComplete: (sessionId: string) => void;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<AutoSaveOutcome>;
   onWriteRecovery: (sessionId: string, model: DocumentModel) => Promise<void>;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;
   onOpenDocumentLink?: (href: string) => void;
@@ -116,7 +116,6 @@ export function MarkdownEditor({
   onEditorStateChange,
   onRegisterSnapshot,
   onAutoSave,
-  onAutoSaveComplete,
   onWriteRecovery,
   onAgentBindingChange,
   onOpenDocumentLink,
@@ -126,7 +125,6 @@ export function MarkdownEditor({
   const model = document.model;
   if (!model) throw new Error("Markdown document model is missing");
   const modelRef = useRef(model);
-  const editVersionRef = useRef(document.revision);
   const previewRef = useRef<HTMLDivElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const syncingScroll = useRef(false);
@@ -210,7 +208,6 @@ export function MarkdownEditor({
     const next = updateMarkdownText(modelRef.current, text);
     if (next === modelRef.current) return;
     modelRef.current = next;
-    editVersionRef.current += 1;
     onModelChange(document.id, next);
   }, [document.id, onModelChange, readOnly]);
 
@@ -243,9 +240,7 @@ export function MarkdownEditor({
     revision: document.revision,
     isDirty: document.isDirty,
     getModel: () => modelRef.current,
-    getEditVersion: () => editVersionRef.current,
     onSave: (model) => onAutoSave(document.id, model),
-    onSaveComplete: () => onAutoSaveComplete(document.id),
     onSaveError: (error) => console.error(`Markdown auto-save failed for ${document.displayName}:`, error),
   });
 

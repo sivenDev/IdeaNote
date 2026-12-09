@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `required` | 6 | 6 | 0 |
 | `feature` | 91 | 90 | 1 |
-| `bugfix` | 57 | 57 | 0 |
+| `bugfix` | 58 | 58 | 0 |
 
 ## Execution Order
 
@@ -189,3 +189,4 @@
 | `B055` | [Raise Agent maximum steps limit to 100](bugs/B055-raise-agent-maximum-steps-limit-to-100.md) | `complete` | 2026-09-01 |
 | `B056` | [Retain the Update Notice after Download Cancellation](bugs/B056-retain-update-notice-after-download-cancel.md) | `complete` | 2026-09-02 |
 | `B057` | [Restore IdeaSketch Page rename, duplicate, and delete actions](bugs/B057-restore-ideasketch-page-actions.md) | `complete` | 2026-09-04 |
+| `B058@ibot-261209-0214-ideanote-save-fix-impl` | [Keep the window responsive while large documents save](bugs/B058@ibot-261209-0214-ideanote-save-fix-impl-keep-window-responsive-during-saves.md) | `complete` | 2026-12-09 |

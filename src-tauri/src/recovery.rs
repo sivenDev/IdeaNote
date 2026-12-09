@@ -1,3 +1,4 @@
+use crate::persistence_queue::{run_blocking, PersistenceQueue};
 use crate::safe_write::{self, WriteMode};
 use crate::workspace::WorkspaceService;
 use chrono::Utc;
@@ -149,31 +150,36 @@ fn valid_recovery_key(key: &str) -> bool {
         && key[..16].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[tauri::command]
-pub fn write_recovery_draft(
-    app: tauri::AppHandle,
-    scope: RecoveryScope,
+/// Queue key for a recovery scope. It mirrors the draft file identity so a
+/// draft write and a later draft delete for one document share a lane.
+fn recovery_key(scope: &RecoveryScope) -> String {
+    match scope {
+        RecoveryScope::Workspace { root, path } => format!("recovery:workspace:{root}\u{0}{path}"),
+        RecoveryScope::Standalone { path, session_id } => {
+            let identity = if path.is_empty() { session_id } else { path };
+            format!("recovery:standalone:{identity}")
+        }
+    }
+}
+
+fn write_draft_at(
+    path: &Path,
+    staging_directory: &Path,
     mut draft: RecoveryDraft,
 ) -> Result<(), String> {
     draft.schema_version = RECOVERY_SCHEMA_VERSION;
     draft.timestamp = Utc::now().to_rfc3339();
     let bytes = serde_json::to_vec_pretty(&draft)
         .map_err(|error| format!("Failed to serialize recovery draft: {error}"))?;
-    let (path, staging_directory) = recovery_locations(&app, &scope)?;
-    atomic_write(&path, &staging_directory, &bytes)
+    atomic_write(path, staging_directory, &bytes)
 }
 
-#[tauri::command]
-pub fn load_recovery_draft(
-    app: tauri::AppHandle,
-    scope: RecoveryScope,
-) -> Result<Option<RecoveryDraft>, String> {
-    let path = recovery_path(&app, &scope)?;
+fn load_draft_at(path: &Path) -> Result<Option<RecoveryDraft>, String> {
     if !path.exists() {
         return Ok(None);
     }
     let bytes =
-        fs::read(&path).map_err(|error| format!("Failed to read recovery draft: {error}"))?;
+        fs::read(path).map_err(|error| format!("Failed to read recovery draft: {error}"))?;
     let draft: RecoveryDraft = serde_json::from_slice(&bytes).map_err(|error| {
         format!(
             "Recovery draft is corrupt and was preserved at {}: {error}",
@@ -189,14 +195,48 @@ pub fn load_recovery_draft(
     Ok(Some(draft))
 }
 
-#[tauri::command]
-pub fn delete_recovery_draft(app: tauri::AppHandle, scope: RecoveryScope) -> Result<(), String> {
-    let path = recovery_path(&app, &scope)?;
+fn delete_draft_at(path: &Path) -> Result<(), String> {
     if path.exists() {
         fs::remove_file(path)
             .map_err(|error| format!("Failed to delete recovery draft: {error}"))?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn write_recovery_draft(
+    app: tauri::AppHandle,
+    scope: RecoveryScope,
+    draft: RecoveryDraft,
+    queue: tauri::State<'_, PersistenceQueue>,
+) -> Result<(), String> {
+    queue
+        .run(recovery_key(&scope), move || {
+            let (path, staging_directory) = recovery_locations(&app, &scope)?;
+            write_draft_at(&path, &staging_directory, draft)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn load_recovery_draft(
+    app: tauri::AppHandle,
+    scope: RecoveryScope,
+) -> Result<Option<RecoveryDraft>, String> {
+    run_blocking(move || load_draft_at(&recovery_path(&app, &scope)?)).await
+}
+
+#[tauri::command]
+pub async fn delete_recovery_draft(
+    app: tauri::AppHandle,
+    scope: RecoveryScope,
+    queue: tauri::State<'_, PersistenceQueue>,
+) -> Result<(), String> {
+    queue
+        .run(recovery_key(&scope), move || {
+            delete_draft_at(&recovery_path(&app, &scope)?)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -323,5 +363,110 @@ mod tests {
             RecoveryScope::Standalone { path, session_id }
                 if path.is_empty() && session_id == "draft-session"
         ));
+    }
+
+    fn draft(marker: &str) -> RecoveryDraft {
+        RecoveryDraft {
+            schema_version: 0,
+            source_path: "drawing.is".to_string(),
+            source_modified: None,
+            timestamp: String::new(),
+            model: serde_json::json!({ "type": "ideasketch", "marker": marker }),
+        }
+    }
+
+    #[test]
+    fn recovery_scope_keys_follow_the_draft_identity() {
+        let workspace = |path: &str| RecoveryScope::Workspace {
+            root: "/root".to_string(),
+            path: path.to_string(),
+        };
+        let standalone = |path: &str, session_id: &str| RecoveryScope::Standalone {
+            path: path.to_string(),
+            session_id: session_id.to_string(),
+        };
+        assert_eq!(recovery_key(&workspace("a.is")), recovery_key(&workspace("a.is")));
+        assert_ne!(recovery_key(&workspace("a.is")), recovery_key(&workspace("b.is")));
+        assert_eq!(
+            recovery_key(&standalone("/a.is", "one")),
+            recovery_key(&standalone("/a.is", "two"))
+        );
+        assert_ne!(
+            recovery_key(&standalone("", "one")),
+            recovery_key(&standalone("", "two"))
+        );
+        assert_ne!(
+            recovery_key(&workspace("/a.is")),
+            recovery_key(&standalone("/a.is", "one"))
+        );
+    }
+
+    #[test]
+    fn queued_draft_writes_and_deletes_apply_in_request_order() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("recovery/0000000000000001.json");
+        let staging = dir.path().join("tmp");
+        let queue = std::sync::Arc::new(PersistenceQueue::default());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = "recovery:standalone:/drawing.is".to_string();
+
+        runtime.block_on(async {
+            // A slow draft write followed by the delete that a completed save
+            // issues: the draft must be gone afterwards.
+            let write = {
+                let (queue, key, path, staging) =
+                    (queue.clone(), key.clone(), path.clone(), staging.clone());
+                tokio::spawn(async move {
+                    queue
+                        .run(key, move || {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                            write_draft_at(&path, &staging, draft("stale"))
+                        })
+                        .await
+                })
+            };
+            let delete = {
+                let (queue, key, path) = (queue.clone(), key.clone(), path.clone());
+                tokio::spawn(async move { queue.run(key, move || delete_draft_at(&path)).await })
+            };
+            write.await.unwrap().unwrap();
+            delete.await.unwrap().unwrap();
+            assert!(!path.exists());
+
+            // Two writes: the later request wins even though the earlier one
+            // is slower.
+            let older = {
+                let (queue, key, path, staging) =
+                    (queue.clone(), key.clone(), path.clone(), staging.clone());
+                tokio::spawn(async move {
+                    queue
+                        .run(key, move || {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                            write_draft_at(&path, &staging, draft("older"))
+                        })
+                        .await
+                })
+            };
+            let newer = {
+                let (queue, key, path, staging) =
+                    (queue.clone(), key.clone(), path.clone(), staging.clone());
+                tokio::spawn(async move {
+                    queue
+                        .run(key, move || write_draft_at(&path, &staging, draft("newer")))
+                        .await
+                })
+            };
+            older.await.unwrap().unwrap();
+            newer.await.unwrap().unwrap();
+        });
+
+        let stored = load_draft_at(&path).unwrap().unwrap();
+        assert_eq!(stored.model["marker"], "newer");
+        assert_eq!(stored.schema_version, RECOVERY_SCHEMA_VERSION);
+        assert!(!stored.timestamp.is_empty());
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     }
 }

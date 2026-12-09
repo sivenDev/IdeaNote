@@ -5,6 +5,8 @@ import { PanelLeft, PanelLeftClose } from "lucide-react";
 import type { DocumentModel, DocumentSession, IdeaSketchDocument, IdeaSketchPage } from "../types";
 import { useEditorSession } from "../hooks/useEditorSession";
 import { useAutoSave } from "../hooks/useAutoSave";
+import type { AutoSaveOutcome } from "../lib/autoSaveAttempt";
+import { isAutoSaveImminent } from "../lib/recoveryDraftPolicy";
 import { useSettings } from "../hooks/useSettings";
 import {
   createEmptyIdeaSketchPage,
@@ -98,9 +100,9 @@ interface IdeaSketchEditorProps {
   onDirty: (sessionId: string) => void;
   onEditorStateChange: (sessionId: string, activePageId: string) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => IdeaSketchDocument) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<void>;
-  onAutoSaveComplete: (sessionId: string) => void;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<AutoSaveOutcome>;
   onWriteRecovery: (sessionId: string, model: IdeaSketchDocument) => Promise<void>;
+  isSaveInFlight: (sessionId: string) => boolean;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;
 }
@@ -114,8 +116,8 @@ export function IdeaSketchEditor({
   onEditorStateChange,
   onRegisterSnapshot,
   onAutoSave,
-  onAutoSaveComplete,
   onWriteRecovery,
+  isSaveInFlight,
   onStartPresentation,
   onAgentBindingChange,
 }: IdeaSketchEditorProps) {
@@ -505,28 +507,84 @@ export function IdeaSketchEditor({
     return () => onRegisterSnapshot(document.id, undefined);
   }, [document.id, flushAndGetDocument, onRegisterSnapshot]);
 
+  const autoSaveEnabled = Boolean(document.filePath) && !readOnly && document.status === "editable";
+  const autoSavesInFlightRef = useRef(0);
+  const hasPendingCommitRef = useRef(hasPendingCommit);
+  hasPendingCommitRef.current = hasPendingCommit;
+  const recoveryWriterRef = useRef({ displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight });
+  recoveryWriterRef.current = { displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight };
+  // Writes a recovery draft for the current content. The host skips a model
+  // object it already wrote, so one editing pause costs one draft.
+  // Collaborators are read through a ref so their identity cannot re-arm the
+  // recovery timer.
+  const writeRecoveryDraftNow = useCallback(() => {
+    const { displayName, flushAndGetDocument: snapshot, onWriteRecovery: write } = recoveryWriterRef.current;
+    write(document.id, snapshot()).catch((error) => {
+      console.warn(`Recovery draft could not be written for ${displayName}:`, error);
+    });
+  }, [document.id]);
+
   useAutoSave({
-    enabled: Boolean(document.filePath) && !readOnly && document.status === "editable",
+    enabled: autoSaveEnabled,
     sessionId: document.id,
     filePath: document.filePath,
-    revision: autoSaveVersion,
+    // Canvas edits move the editor session's version; document changes that
+    // bypass the canvas (reordering or deleting a Page that is not active)
+    // only move the store revision. Either one must schedule an autosave.
+    revision: autoSaveVersion + document.revision,
     isDirty: document.isDirty || hasPendingCommit,
     getModel: flushAndGetDocument,
-    getEditVersion,
-    onSave: (model) => onAutoSave(document.id, model),
-    onSaveComplete: () => onAutoSaveComplete(document.id),
-    onSaveError: (error) => console.error(`Auto-save failed for ${document.displayName ?? document.filePath}:`, error),
+    onSave: async (model) => {
+      autoSavesInFlightRef.current += 1;
+      // The recovery timer below covers a long write only when this
+      // autosave's flush re-armed it. Content the previous save's settlement
+      // already committed re-arms nothing, so a write that outlasts the
+      // timer would leave an edit made at the end of that save in memory
+      // only. Give such a write one draft of what it is writing; the host
+      // skips a model it already wrote, and newer edits arm the timer
+      // themselves, so no pause costs a second draft.
+      const draftTimer = window.setTimeout(() => {
+        if (readOnly || hasPendingCommitRef.current || editorStateRef.current.document !== model) return;
+        recoveryWriterRef.current.onWriteRecovery(document.id, model).catch((error) => {
+          console.warn(`Recovery draft could not be written for ${recoveryWriterRef.current.displayName}:`, error);
+        });
+      }, 1200);
+      try {
+        const outcome = await onAutoSave(document.id, model);
+        // Superseded by a newer save request that may still fail: keep the
+        // edit protected. Identical content is not written twice.
+        if (outcome === "superseded" && !readOnly) writeRecoveryDraftNow();
+        return outcome;
+      } finally {
+        window.clearTimeout(draftTimer);
+        autoSavesInFlightRef.current -= 1;
+      }
+    },
+    onSaveError: (error) => {
+      console.error(`Auto-save failed for ${document.displayName ?? document.filePath}:`, error);
+      // The save did not happen, so the draft is the only crash protection.
+      if (!readOnly) writeRecoveryDraftNow();
+    },
   });
 
   useEffect(() => {
     if (readOnly || (!document.isDirty && !hasPendingCommit)) return;
     const timer = window.setTimeout(() => {
-      onWriteRecovery(document.id, flushAndGetDocument()).catch((error) => {
-        console.warn(`Recovery draft could not be written for ${document.displayName ?? document.filePath}:`, error);
-      });
+      // Autosave fires 800 ms after this timer with the same content, so the
+      // draft would only duplicate it. Whenever autosave cannot do that
+      // (conflict, read-only, no saved path, disabled, or a save is still in
+      // flight) the draft is written. A manual save counts as well: autosave
+      // queues behind it. The autosave flush re-arms this timer, so a save
+      // that runs longer than the timer also gets one draft of the content
+      // it is writing, which covers a crash in the middle of it.
+      if (isAutoSaveImminent({
+        autoSaveEnabled,
+        autoSaveInFlight: autoSavesInFlightRef.current > 0 || recoveryWriterRef.current.isSaveInFlight(document.id),
+      })) return;
+      writeRecoveryDraftNow();
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [autoSaveVersion, document.displayName, document.filePath, document.id, document.isDirty, document.revision, flushAndGetDocument, hasPendingCommit, onWriteRecovery, readOnly]);
+  }, [autoSaveEnabled, autoSaveVersion, document.filePath, document.id, document.isDirty, document.revision, hasPendingCommit, readOnly, writeRecoveryDraftNow]);
 
   const cameras = useMemo(() => extractCameras(draft.elements), [draft.elements]);
   const activeCameraId = selectedCameraId && cameras.some((camera) => camera.id === selectedCameraId)

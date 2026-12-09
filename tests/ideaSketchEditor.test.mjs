@@ -531,7 +531,10 @@ test('host registration lifecycle survives StrictMode replay and document switch
 });
 
 test('saved editable documents autosave in both modes while Page-scoped Cameras remain inside IdeaSketch', () => {
-  assert.match(source, /enabled: Boolean\(document\.filePath\) && !readOnly && document\.status === "editable"/);
+  assert.match(source, /const autoSaveEnabled = Boolean\(document\.filePath\) && !readOnly && document\.status === "editable";/);
+  assert.match(source, /useAutoSave\(\{\s*enabled: autoSaveEnabled,/);
+  assert.match(source, /revision: autoSaveVersion \+ document\.revision,/, 'document changes that bypass the canvas must also schedule an autosave');
+  assert.doesNotMatch(source, /onAutoSaveComplete|onSaveComplete/, 'the save flow decides whether an autosave saved the document');
   assert.doesNotMatch(source, /enabled: document\.mode === "workspace"/);
   assert.match(source, /<SlideCanvas/);
   assert.match(source, /<IdeaSketchNavigator/);
@@ -572,4 +575,27 @@ test('selection conversion stays inside the active Page draft boundary', () => {
   assert.match(source, /requestAnimationFrame/);
   assert.doesNotMatch(source, /buildCurrentPageStyleConversion|buildNewPageStyleConversion/);
   assert.match(canvas, /onConvertSelection=\{handleConvertSelection\}/);
+});
+
+test('recovery drafts are deduplicated, skipped only for an idle autosave, and written when autosave fails', async () => {
+  const { readFile: read } = await import('node:fs/promises');
+  const editor = await read(new URL('../src/components/IdeaSketchEditor.tsx', import.meta.url), 'utf8');
+  const layout = await read(new URL('../src/components/EditorLayout.tsx', import.meta.url), 'utf8');
+  const effect = editor.match(/useEffect\(\(\) => \{\s*if \(readOnly \|\| \(!document\.isDirty && !hasPendingCommit\)\) return;[\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
+
+  assert.match(layout, /recoveryDrafts: createRecoveryDraftTracker\(\)/);
+  assert.match(effect, /isAutoSaveImminent\(\{/);
+  assert.match(effect, /writeRecoveryDraftNow\(\)/);
+  assert.doesNotMatch(effect, /onWriteRecovery\]|, onWriteRecovery,/, 'the callback identity must not re-arm the timer');
+  assert.doesNotMatch(editor, /createRecoveryDraftTracker/, 'deduplication belongs to the save flow, which also deletes drafts');
+  assert.match(editor, /onSaveError: \(error\) => \{[\s\S]*?writeRecoveryDraftNow\(\);/);
+  assert.match(editor, /autoSavesInFlightRef\.current \+= 1/);
+  assert.match(effect, /autoSaveInFlight: autoSavesInFlightRef\.current > 0 \|\| recoveryWriterRef\.current\.isSaveInFlight\(document\.id\)/, 'a manual save in flight also needs a draft');
+  assert.match(layout, /isSaveInFlight: saveQueue\.isBusy,/);
+  // A long autosave write gets one draft of the model it writes, unless newer edits are pending.
+  assert.match(editor, /const draftTimer = window\.setTimeout\(\(\) => \{\s*if \(readOnly \|\| hasPendingCommitRef\.current \|\| editorStateRef\.current\.document !== model\) return;\s*recoveryWriterRef\.current\.onWriteRecovery\(document\.id, model\)[\s\S]*?\}, 1200\);/);
+  assert.match(editor, /finally \{\s*window\.clearTimeout\(draftTimer\);\s*autoSavesInFlightRef\.current -= 1;/);
+
+  assert.match(layout, /writeRecovery: handleWriteRecovery,/);
+  assert.match(layout, /const saveFlow = useMemo\(\(\) => createDocumentSaveFlow\(\{[\s\S]*?\}\), \[dispatch, saveQueue, saveStandaloneDocumentWithTracking\]\);/, 'handleWriteRecovery must keep a stable identity');
 });

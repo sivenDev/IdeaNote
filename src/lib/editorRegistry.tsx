@@ -8,6 +8,7 @@ import type {
   MarkdownEditorState,
 } from "../types";
 import type { ActiveAgentEditorBinding } from "./agent/types";
+import type { AutoSaveOutcome } from "./autoSaveAttempt";
 import { IdeaSketchEditor } from "../components/IdeaSketchEditor";
 import { MarkdownEditor } from "../components/MarkdownEditor";
 
@@ -19,9 +20,10 @@ export interface DocumentEditorContributionProps {
   onDirty: (sessionId: string) => void;
   onEditorStateChange: (sessionId: string, editorState: DocumentSession["editorState"]) => void;
   onRegisterSnapshot: (sessionId: string, provider?: () => DocumentModel) => void;
-  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<void>;
-  onAutoSaveComplete: (sessionId: string) => void;
+  onAutoSave: (sessionId: string, model: DocumentModel) => Promise<AutoSaveOutcome>;
   onWriteRecovery: (sessionId: string, model: DocumentModel) => Promise<void>;
+  /** True while any save of the document, manual or automatic, is running or queued. */
+  isSaveInFlight: (sessionId: string) => boolean;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;
   onOpenDocumentLink?: (href: string) => void;
@@ -46,8 +48,8 @@ function IdeaSketchContribution(props: DocumentEditorContributionProps) {
       onEditorStateChange={(sessionId, activePageId) => props.onEditorStateChange(sessionId, { activePageId })}
       onRegisterSnapshot={props.onRegisterSnapshot}
       onAutoSave={props.onAutoSave}
-      onAutoSaveComplete={props.onAutoSaveComplete}
       onWriteRecovery={props.onWriteRecovery}
+      isSaveInFlight={props.isSaveInFlight}
       onStartPresentation={props.onStartPresentation}
       onAgentBindingChange={props.onAgentBindingChange}
     />
@@ -64,7 +66,6 @@ function MarkdownContribution(props: DocumentEditorContributionProps) {
       onEditorStateChange={(sessionId, markdown: MarkdownEditorState) => props.onEditorStateChange(sessionId, { markdown })}
       onRegisterSnapshot={props.onRegisterSnapshot}
       onAutoSave={props.onAutoSave}
-      onAutoSaveComplete={props.onAutoSaveComplete}
       onWriteRecovery={props.onWriteRecovery}
       onAgentBindingChange={props.onAgentBindingChange}
       onOpenDocumentLink={props.onOpenDocumentLink}

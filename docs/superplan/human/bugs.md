@@ -452,3 +452,10 @@ Agent assistant responses can show Markdown syntax and collapsed headings or par
 - created: 2026-09-04
 
 在编辑器的 Pages 列表中，当前 Page 行右侧的重命名、复制、删除三个按钮点击后没有可见效果。期望：重命名打开并完成 Page 名称编辑，复制创建对应的新 Page，删除移除目标 Page；其它 Page 导航和现有数据保持不变。
+
+## B058@ibot-261209-0214-ideanote-save-fix-impl: Keep the window responsive while large documents save
+
+- status: done
+- created: 2026-12-09
+
+Editing a large multi-page .is document (hundreds of MB of embedded images) freezes the window for several seconds after every editing pause. save_file, save_workspace_document, and write_recovery_draft run synchronously on the native main thread, the recovery draft is written two or three times per pause on top of the autosave, and continuing to edit while a save takes longer than about two seconds raises a false File conflict that stops autosave. Expected: persistence runs off the main thread with per-file ordering, one recovery draft at most per pause (skipped when autosave is about to run, kept whenever autosave is unavailable), and no false conflict while real external changes are still never overwritten silently. The file format and save protocol stay unchanged.

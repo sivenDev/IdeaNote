@@ -4,6 +4,7 @@ import {
   applyWorkspaceTreeEvent,
   classifyExternalDocumentChange,
   classifyInspectedDocument,
+  classifySaveTargetInspection,
   isApplicationOwnedStandaloneInspection,
 } from '../src/lib/externalFileChanges.ts';
 
@@ -127,4 +128,37 @@ test('incremental tree events retain custom sibling order and append new entries
     ['folder', 'folder/b.is', 'folder/a.is'],
   );
   assert.deepEqual(created[0].children.map((item) => item.path), ['folder/b.is', 'folder/a.is', 'folder/c.is']);
+});
+
+test('save-time inspection accepts only the application\'s own last write on top of the base rules', () => {
+  const snapshot = document({ isDirty: true, sourceModified: 'before-save' });
+  const ownWrite = { exists: true, readOnly: false, modified: 'saved-by-app' };
+
+  // Without ownership knowledge a stale snapshot looks like an external change.
+  assert.equal(classifySaveTargetInspection(snapshot, ownWrite).kind, 'modified');
+  // The snapshot is exactly the state our write replaced: it is our own write.
+  assert.equal(classifySaveTargetInspection(snapshot, ownWrite, { modified: 'saved-by-app', replaced: 'before-save' }).kind, 'none');
+  // Any other modification time is still a conflict.
+  const external = classifySaveTargetInspection(
+    snapshot,
+    { ...ownWrite, modified: 'changed-externally' },
+    { modified: 'saved-by-app', replaced: 'before-save' },
+  );
+  assert.equal(external.kind, 'modified');
+  assert.equal(external.status, 'conflict');
+  // The document moved on through another path (for example a reload of an
+  // external version), so an old own write no longer vouches for the disk.
+  assert.equal(classifySaveTargetInspection(
+    { ...snapshot, sourceModified: 'reloaded-external' },
+    ownWrite,
+    { modified: 'saved-by-app', replaced: 'before-save' },
+  ).kind, 'modified');
+  // Ownership never hides missing or read-only targets.
+  assert.equal(classifySaveTargetInspection(snapshot, { exists: false, readOnly: false }, { modified: 'saved-by-app', replaced: 'before-save' }).kind, 'missing');
+  assert.equal(classifySaveTargetInspection(snapshot, { ...ownWrite, readOnly: true }, { modified: 'saved-by-app', replaced: 'before-save' }).kind, 'read-only');
+  assert.equal(classifySaveTargetInspection(
+    { ...snapshot, status: 'missing' },
+    ownWrite,
+    { modified: 'saved-by-app', replaced: 'before-save' },
+  ).kind, 'modified');
 });

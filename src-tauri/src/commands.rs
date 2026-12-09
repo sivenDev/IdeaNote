@@ -1,4 +1,5 @@
 use crate::document_formats::{self, DocumentFileData, OpenDocumentResult};
+use crate::persistence_queue::{document_key, run_blocking, PersistenceQueue};
 use crate::safe_write::{self, WriteMode};
 use crate::workspace::{
     WorkspaceEntry, WorkspaceMutationResult, WorkspaceOpenResult, WorkspaceSaveResult,
@@ -9,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
-use tauri::command;
+use tauri::{command, Manager, State};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -83,24 +84,35 @@ pub fn create_file(path: String) -> Result<DocumentFileData, String> {
 }
 
 #[command]
-pub fn open_file(path: String) -> Result<OpenDocumentResult, String> {
-    let path = PathBuf::from(&path);
-    let result = document_formats::open_file(&path)?;
+pub async fn open_file(path: String) -> Result<OpenDocumentResult, String> {
+    run_blocking(move || {
+        let path = PathBuf::from(&path);
+        let result = document_formats::open_file(&path)?;
 
-    // Opening a file should always refresh its recent-file timestamp, but a
-    // failure to write user config must not block the actual file open.
-    if let Err(err) = crate::recent_files::add_recent_file(path.to_string_lossy().to_string()) {
-        eprintln!("[IdeaSlide] Failed to refresh recent file entry after open: {err}");
-    }
+        // Opening a file should always refresh its recent-file timestamp, but a
+        // failure to write user config must not block the actual file open.
+        if let Err(err) = crate::recent_files::add_recent_file(path.to_string_lossy().to_string())
+        {
+            eprintln!("[IdeaSlide] Failed to refresh recent file entry after open: {err}");
+        }
 
-    Ok(result)
+        Ok(result)
+    })
+    .await
 }
 
 #[command]
-pub fn save_file(path: String, data: DocumentFileData) -> Result<(), String> {
+pub async fn save_file(
+    path: String,
+    data: DocumentFileData,
+    queue: State<'_, PersistenceQueue>,
+) -> Result<(), String> {
     let path = PathBuf::from(&path);
-
-    document_formats::write_file(&path, &data)
+    queue
+        .run(document_key(&path), move || {
+            document_formats::write_file(&path, &data)
+        })
+        .await
 }
 
 #[command]
@@ -119,7 +131,15 @@ pub fn inspect_file(path: String) -> Result<FileInspection, String> {
 }
 
 #[command]
-pub fn rename_standalone_path(path: String, new_name: String) -> Result<RenamedPathResult, String> {
+pub fn rename_standalone_path(
+    path: String,
+    new_name: String,
+    queue: State<'_, PersistenceQueue>,
+) -> Result<RenamedPathResult, String> {
+    queue.exclusive(|| rename_standalone_path_now(path, new_name))
+}
+
+fn rename_standalone_path_now(path: String, new_name: String) -> Result<RenamedPathResult, String> {
     let source = PathBuf::from(&path);
     let metadata = std::fs::symlink_metadata(&source)
         .map_err(|error| format!("Failed to inspect file: {error}"))?;
@@ -137,7 +157,15 @@ pub fn rename_standalone_path(path: String, new_name: String) -> Result<RenamedP
 }
 
 #[command]
-pub fn rename_workspace_root(root: String, new_name: String) -> Result<RenamedPathResult, String> {
+pub fn rename_workspace_root(
+    root: String,
+    new_name: String,
+    queue: State<'_, PersistenceQueue>,
+) -> Result<RenamedPathResult, String> {
+    queue.exclusive(|| rename_workspace_root_now(root, new_name))
+}
+
+fn rename_workspace_root_now(root: String, new_name: String) -> Result<RenamedPathResult, String> {
     let source = PathBuf::from(&root);
     let metadata = std::fs::symlink_metadata(&source)
         .map_err(|error| format!("Failed to inspect Workspace: {error}"))?;
@@ -249,8 +277,14 @@ pub fn read_import_file(path: String) -> Result<String, String> {
 }
 
 #[command]
-pub fn open_workspace_document(root: String, path: String) -> Result<OpenDocumentResult, String> {
-    WorkspaceService::open(PathBuf::from(root).as_path())?.open_document(&path)
+pub async fn open_workspace_document(
+    root: String,
+    path: String,
+) -> Result<OpenDocumentResult, String> {
+    run_blocking(move || {
+        WorkspaceService::open(PathBuf::from(root).as_path())?.open_document(&path)
+    })
+    .await
 }
 
 #[command]
@@ -282,8 +316,11 @@ pub fn rename_workspace_entry(
     root: String,
     path: String,
     new_name: String,
+    queue: State<'_, PersistenceQueue>,
 ) -> Result<WorkspaceEntry, String> {
-    WorkspaceService::open(PathBuf::from(root).as_path())?.rename_entry(&path, &new_name)
+    queue.exclusive(|| {
+        WorkspaceService::open(PathBuf::from(root).as_path())?.rename_entry(&path, &new_name)
+    })
 }
 
 #[command]
@@ -291,27 +328,40 @@ pub fn move_workspace_entry(
     root: String,
     path: String,
     destination_parent_path: String,
+    queue: State<'_, PersistenceQueue>,
 ) -> Result<WorkspaceEntry, String> {
-    WorkspaceService::open(PathBuf::from(root).as_path())?
-        .move_entry(&path, &destination_parent_path)
+    queue.exclusive(|| {
+        WorkspaceService::open(PathBuf::from(root).as_path())?
+            .move_entry(&path, &destination_parent_path)
+    })
 }
 
 #[command]
-pub fn trash_workspace_entry(root: String, path: String) -> Result<(), String> {
-    WorkspaceService::open(PathBuf::from(root).as_path())?.trash_entry(&path)
+pub fn trash_workspace_entry(
+    root: String,
+    path: String,
+    queue: State<'_, PersistenceQueue>,
+) -> Result<(), String> {
+    queue.exclusive(|| WorkspaceService::open(PathBuf::from(root).as_path())?.trash_entry(&path))
 }
 
 #[command]
-pub fn save_workspace_document(
+pub async fn save_workspace_document(
+    app: tauri::AppHandle,
     root: String,
     path: String,
     data: DocumentFileData,
-    watcher: tauri::State<'_, WorkspaceWatcherState>,
+    queue: State<'_, PersistenceQueue>,
 ) -> Result<WorkspaceSaveResult, String> {
     let root = PathBuf::from(root);
-    watcher.with_expected_write(&root, &path, || {
-        WorkspaceService::open(&root)?.save_document(&path, &data)
-    })
+    queue
+        .run(document_key(&root.join(&path)), move || {
+            let watcher = app.state::<WorkspaceWatcherState>();
+            watcher.with_expected_write(&root, &path, || {
+                WorkspaceService::open(&root)?.save_document(&path, &data)
+            })
+        })
+        .await
 }
 
 #[command]
@@ -392,7 +442,7 @@ mod tests {
         let source_path = source.to_string_lossy().to_string();
         crate::recent_files::add_recent_file(source_path.clone()).unwrap();
 
-        let renamed = rename_standalone_path(source_path, "after.md".to_string()).unwrap();
+        let renamed = rename_standalone_path_now(source_path, "after.md".to_string()).unwrap();
 
         assert!(directory.path().join("after.md").is_file());
         assert_eq!(crate::recent_files::get_recent_files().unwrap()[0].path, renamed.path);
@@ -411,7 +461,8 @@ mod tests {
         let source_path = source.to_string_lossy().to_string();
         open_workspace(source_path.clone()).unwrap();
 
-        let renamed = rename_workspace_root(source_path, "after-workspace".to_string()).unwrap();
+        let renamed =
+            rename_workspace_root_now(source_path, "after-workspace".to_string()).unwrap();
 
         assert!(parent.path().join("after-workspace").is_dir());
         assert_eq!(crate::recent_files::get_recent_workspaces().unwrap()[0].path, renamed.path);
@@ -430,7 +481,11 @@ mod tests {
             Some("drawing.is".to_string()),
         )
         .unwrap();
-        let opened = open_workspace_document(root, "drawing.is".to_string()).unwrap();
+        let opened = tauri::async_runtime::block_on(open_workspace_document(
+            root,
+            "drawing.is".to_string(),
+        ))
+        .unwrap();
         assert!(matches!(opened, OpenDocumentResult::Editable { .. }));
     }
 

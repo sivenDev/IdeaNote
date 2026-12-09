@@ -1,6 +1,7 @@
 import { invoke, type Channel } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { createSerialTaskQueue } from "./serialTaskQueue.ts";
 import type {
   DocumentModel,
   RecentFile,
@@ -278,6 +279,20 @@ export async function trashWorkspaceEntry(root: string, path: string): Promise<v
   await invoke("trash_workspace_entry", { root, path });
 }
 
+// Async Tauri commands are dispatched concurrently, so request order is only
+// preserved when one target never has two invokes in flight.
+const persistenceQueue = createSerialTaskQueue();
+
+function documentQueueKey(path: string): string {
+  return `document:${path}`;
+}
+
+function recoveryQueueKey(scope: RecoveryScopeData): string {
+  return scope.mode === "workspace"
+    ? `recovery:workspace:${scope.root}\u0000${scope.path}`
+    : `recovery:standalone:${scope.path || scope.sessionId}`;
+}
+
 export async function saveWorkspaceDocument(
   root: string,
   path: string,
@@ -285,22 +300,27 @@ export async function saveWorkspaceDocument(
 ): Promise<WorkspaceSaveResult> {
   const definition = getFileTypeDefinition(model.type);
   if (!definition) throw new Error(`Unsupported document type: ${model.type}`);
-  const data = await definition.serialize(model);
-  const result = await invoke<WorkspaceSaveResult>("save_workspace_document", {
-    root,
-    path,
-    data: { type: model.type, data },
+  const fullPath = joinFilesystemPath(root, path);
+  return persistenceQueue.run(documentQueueKey(fullPath), async () => {
+    const data = await definition.serialize(model);
+    const result = await invoke<WorkspaceSaveResult>("save_workspace_document", {
+      root,
+      path,
+      data: { type: model.type, data },
+    });
+    const inspection = await inspectFile(fullPath);
+    return { ...result, sourceModified: inspection.modified ?? undefined };
   });
-  const inspection = await inspectFile(joinFilesystemPath(root, path));
-  return { ...result, sourceModified: inspection.modified ?? undefined };
 }
 
 export async function saveStandaloneDocument(path: string, model: DocumentModel): Promise<FileInspection> {
   const definition = getFileTypeDefinition(model.type);
   if (!definition) throw new Error(`Unsupported document type: ${model.type}`);
-  const data = await definition.serialize(model);
-  await invoke("save_file", { path, data: { type: model.type, data } });
-  return inspectFile(path);
+  return persistenceQueue.run(documentQueueKey(path), async () => {
+    const data = await definition.serialize(model);
+    await invoke("save_file", { path, data: { type: model.type, data } });
+    return inspectFile(path);
+  });
 }
 
 export async function inspectFile(path: string): Promise<FileInspection> {
@@ -373,7 +393,7 @@ export type RecoveryScopeData =
 
 export async function writeRecoveryDraft(scope: RecoveryScopeData, draft: RecoveryDraftData): Promise<void> {
   if (!("__TAURI_INTERNALS__" in window)) return;
-  await invoke("write_recovery_draft", { scope, draft });
+  await persistenceQueue.run(recoveryQueueKey(scope), () => invoke("write_recovery_draft", { scope, draft }));
 }
 
 export async function loadRecoveryDraft(scope: RecoveryScopeData): Promise<RecoveryDraftData | null> {
@@ -383,7 +403,7 @@ export async function loadRecoveryDraft(scope: RecoveryScopeData): Promise<Recov
 
 export async function deleteRecoveryDraft(scope: RecoveryScopeData): Promise<void> {
   if (!("__TAURI_INTERNALS__" in window)) return;
-  await invoke("delete_recovery_draft", { scope });
+  await persistenceQueue.run(recoveryQueueKey(scope), () => invoke("delete_recovery_draft", { scope }));
 }
 
 export interface StandaloneRecoveryRecordData {
