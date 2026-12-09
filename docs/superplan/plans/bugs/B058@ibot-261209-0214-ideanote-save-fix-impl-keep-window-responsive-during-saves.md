@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "complete"
+status: "in_progress"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -127,6 +127,38 @@ Verification evidence (2026-12-09, Apple M4 Pro):
   - `rename_standalone_path` issued during an in-flight save waits for it (1.7 s) and succeeds.
 - Not exercised in the running application: Workspace mode, Windows, and the Markdown editor.
 
+## Task 5: Keep edits made during a manual save dirty and protected
+
+Reopened on 2026-12-09 after independent review of Tasks 1–3. The review is within the approved A/B/C scope; no format, text, or version change.
+
+**Defect:** Moving saves off the main thread made it possible to edit while a manual save, first save, or Save As is in flight. `saveDocument` snapshotted once, then unconditionally deleted the recovery draft and dispatched `MARK_DOCUMENT_SAVED`. Edits made during the save ended up in memory only: shown as saved, without a draft, and never autosaved. Variants on a document with a path: the draft of the newer content was deleted and never rewritten because the draft tracker deduplicates by model identity, and a failing follow-up save classified the clean-looking document as `external-change` (Reload) instead of `conflict`.
+**Outcome:** After a manual save, first save, or Save As, a document whose content changed during the save stays dirty, keeps a recovery draft of the newer content, and is saved by the next autosave or manual save. A failed save or failed follow-up save leaves a draft of the newer content and reports `conflict`. A deleted draft can be written again for the same content.
+**Files:**
+- Create: `src/lib/documentSaveFlow.ts`
+- Create: `src/lib/autoSaveAttempt.ts`
+- Modify: `src/components/EditorLayout.tsx`
+- Modify: `src/components/IdeaSketchEditor.tsx`
+- Modify: `src/hooks/useAutoSave.ts`
+- Modify: `src/lib/recoveryDraftPolicy.ts`
+- Modify: `src/lib/editorRegistry.tsx`
+- Test: `tests/documentSaveFlow.test.mjs`
+- Test: `tests/recoveryDraftPolicy.test.mjs`
+- Test: `tests/standaloneAutoSave.test.mjs`
+- Test: `tests/ideaSketchEditor.test.mjs`
+
+**Change Map:**
+- `documentSaveFlow.ts`: the manual save, autosave, autosave-completion, and recovery-draft write/delete flow moves out of `EditorLayout.tsx` unchanged, behind an injected host, so save/edit/draft interleavings run in tests against the real reducer, save queue, and draft tracker. Then: after the write, the flow compares the editor's current model with the model it wrote; when they differ it only records the new modification time (and path), keeps the document dirty, and keeps or writes the draft of the newer content. Draft deletion clears the tracker entry. Own-write records are forgotten on reload, document close, and Save As.
+- `autoSaveAttempt.ts` / `useAutoSave.ts`: the autosave run (edit-version guard) becomes a plain function used by the hook.
+- `IdeaSketchEditor.tsx` / `editorRegistry.tsx`: the draft timer treats any in-flight save of the document, manual included, as "autosave not imminent".
+
+**Verification:**
+- Red/green: `node --test tests/documentSaveFlow.test.mjs` fails on the extracted, behavior-preserving flow and passes after the fix.
+- `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
+- Instrumented release build with an artificial save delay: edit during the first save of an untitled document; the document stays dirty and is saved again, the file on disk contains the edit, and a `kill -9` before the follow-up save offers the edit as a recovery draft. Re-run the `p18-img5` stall measurement, the edit-during-slow-save scenario, and the external-modification scenario.
+
+- [ ] Edits made during a manual save, first save, or Save As stay dirty and protected.
+- [ ] Review suggestions handled; earlier results not regressed.
+
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
 - `src-tauri/src/commands.rs`
@@ -134,3 +166,4 @@ Verification evidence (2026-12-09, Apple M4 Pro):
 - `src/components/EditorLayout.tsx`
 - `src/components/IdeaSketchEditor.tsx`
 - `src/lib/externalFileChanges.ts`
+- `src/lib/documentSaveFlow.ts`
