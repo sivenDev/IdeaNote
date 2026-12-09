@@ -509,6 +509,8 @@ export function IdeaSketchEditor({
 
   const autoSaveEnabled = Boolean(document.filePath) && !readOnly && document.status === "editable";
   const autoSavesInFlightRef = useRef(0);
+  const hasPendingCommitRef = useRef(hasPendingCommit);
+  hasPendingCommitRef.current = hasPendingCommit;
   const recoveryWriterRef = useRef({ displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight });
   recoveryWriterRef.current = { displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight };
   // Writes a recovery draft for the current content. The host skips a model
@@ -534,6 +536,19 @@ export function IdeaSketchEditor({
     getModel: flushAndGetDocument,
     onSave: async (model) => {
       autoSavesInFlightRef.current += 1;
+      // The recovery timer below covers a long write only when this
+      // autosave's flush re-armed it. Content the previous save's settlement
+      // already committed re-arms nothing, so a write that outlasts the
+      // timer would leave an edit made at the end of that save in memory
+      // only. Give such a write one draft of what it is writing; the host
+      // skips a model it already wrote, and newer edits arm the timer
+      // themselves, so no pause costs a second draft.
+      const draftTimer = window.setTimeout(() => {
+        if (readOnly || hasPendingCommitRef.current || editorStateRef.current.document !== model) return;
+        recoveryWriterRef.current.onWriteRecovery(document.id, model).catch((error) => {
+          console.warn(`Recovery draft could not be written for ${recoveryWriterRef.current.displayName}:`, error);
+        });
+      }, 1200);
       try {
         const outcome = await onAutoSave(document.id, model);
         // Superseded by a newer save request that may still fail: keep the
@@ -541,6 +556,7 @@ export function IdeaSketchEditor({
         if (outcome === "superseded" && !readOnly) writeRecoveryDraftNow();
         return outcome;
       } finally {
+        window.clearTimeout(draftTimer);
         autoSavesInFlightRef.current -= 1;
       }
     },

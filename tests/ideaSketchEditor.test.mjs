@@ -592,6 +592,9 @@ test('recovery drafts are deduplicated, skipped only for an idle autosave, and w
   assert.match(editor, /autoSavesInFlightRef\.current \+= 1/);
   assert.match(effect, /autoSaveInFlight: autoSavesInFlightRef\.current > 0 \|\| recoveryWriterRef\.current\.isSaveInFlight\(document\.id\)/, 'a manual save in flight also needs a draft');
   assert.match(layout, /isSaveInFlight: saveQueue\.isBusy,/);
+  // A long autosave write gets one draft of the model it writes, unless newer edits are pending.
+  assert.match(editor, /const draftTimer = window\.setTimeout\(\(\) => \{\s*if \(readOnly \|\| hasPendingCommitRef\.current \|\| editorStateRef\.current\.document !== model\) return;\s*recoveryWriterRef\.current\.onWriteRecovery\(document\.id, model\)[\s\S]*?\}, 1200\);/);
+  assert.match(editor, /finally \{\s*window\.clearTimeout\(draftTimer\);\s*autoSavesInFlightRef\.current -= 1;/);
 
   assert.match(layout, /writeRecovery: handleWriteRecovery,/);
   assert.match(layout, /const saveFlow = useMemo\(\(\) => createDocumentSaveFlow\(\{[\s\S]*?\}\), \[dispatch, saveQueue, saveStandaloneDocumentWithTracking\]\);/, 'handleWriteRecovery must keep a stable identity');
