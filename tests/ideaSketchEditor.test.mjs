@@ -588,6 +588,8 @@ test('recovery drafts are deduplicated, skipped only for an idle autosave, and w
   assert.doesNotMatch(editor, /createRecoveryDraftTracker/, 'deduplication belongs to the save flow, which also deletes drafts');
   assert.match(editor, /onSaveError: \(error\) => \{[\s\S]*?writeRecoveryDraftNow\(\);/);
   assert.match(editor, /autoSavesInFlightRef\.current \+= 1/);
+  assert.match(effect, /autoSaveInFlight: autoSavesInFlightRef\.current > 0 \|\| recoveryWriterRef\.current\.isSaveInFlight\(document\.id\)/, 'a manual save in flight also needs a draft');
+  assert.match(layout, /isSaveInFlight: saveQueue\.isBusy,/);
 
   assert.match(layout, /writeRecovery: handleWriteRecovery,/);
   assert.match(layout, /const saveFlow = useMemo\(\(\) => createDocumentSaveFlow\(\{[\s\S]*?\}\), \[dispatch, saveQueue, saveStandaloneDocumentWithTracking\]\);/, 'handleWriteRecovery must keep a stable identity');

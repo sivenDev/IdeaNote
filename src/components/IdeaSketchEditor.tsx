@@ -102,6 +102,7 @@ interface IdeaSketchEditorProps {
   onAutoSave: (sessionId: string, model: DocumentModel) => Promise<boolean | void>;
   onAutoSaveComplete: (sessionId: string) => void;
   onWriteRecovery: (sessionId: string, model: IdeaSketchDocument) => Promise<void>;
+  isSaveInFlight: (sessionId: string) => boolean;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;
 }
@@ -117,6 +118,7 @@ export function IdeaSketchEditor({
   onAutoSave,
   onAutoSaveComplete,
   onWriteRecovery,
+  isSaveInFlight,
   onStartPresentation,
   onAgentBindingChange,
 }: IdeaSketchEditorProps) {
@@ -508,8 +510,8 @@ export function IdeaSketchEditor({
 
   const autoSaveEnabled = Boolean(document.filePath) && !readOnly && document.status === "editable";
   const autoSavesInFlightRef = useRef(0);
-  const recoveryWriterRef = useRef({ displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery });
-  recoveryWriterRef.current = { displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery };
+  const recoveryWriterRef = useRef({ displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight });
+  recoveryWriterRef.current = { displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery, isSaveInFlight };
   // Writes a recovery draft for the current content. The host skips a model
   // object it already wrote, so one editing pause costs one draft.
   // Collaborators are read through a ref so their identity cannot re-arm the
@@ -555,12 +557,13 @@ export function IdeaSketchEditor({
       // Autosave fires 800 ms after this timer with the same content, so the
       // draft would only duplicate it. Whenever autosave cannot do that
       // (conflict, read-only, no saved path, disabled, or a save is still in
-      // flight) the draft is written. The autosave flush re-arms this timer,
-      // so a save that runs longer than the timer also gets one draft of the
-      // content it is writing, which covers a crash in the middle of it.
+      // flight) the draft is written. A manual save counts as well: autosave
+      // queues behind it. The autosave flush re-arms this timer, so a save
+      // that runs longer than the timer also gets one draft of the content
+      // it is writing, which covers a crash in the middle of it.
       if (isAutoSaveImminent({
         autoSaveEnabled,
-        autoSaveInFlight: autoSavesInFlightRef.current > 0,
+        autoSaveInFlight: autoSavesInFlightRef.current > 0 || recoveryWriterRef.current.isSaveInFlight(document.id),
       })) return;
       writeRecoveryDraftNow();
     }, 1200);

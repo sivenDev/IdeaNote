@@ -22,6 +22,8 @@ export interface DocumentEditorContributionProps {
   onAutoSave: (sessionId: string, model: DocumentModel) => Promise<boolean | void>;
   onAutoSaveComplete: (sessionId: string) => void;
   onWriteRecovery: (sessionId: string, model: DocumentModel) => Promise<void>;
+  /** True while any save of the document, manual or automatic, is running or queued. */
+  isSaveInFlight: (sessionId: string) => boolean;
   onStartPresentation: (sessionId: string, page: IdeaSketchPage, mode: "preview" | "fullscreen") => void;
   onAgentBindingChange: (binding: ActiveAgentEditorBinding | undefined, documentId: string) => void;
   onOpenDocumentLink?: (href: string) => void;
@@ -48,6 +50,7 @@ function IdeaSketchContribution(props: DocumentEditorContributionProps) {
       onAutoSave={props.onAutoSave}
       onAutoSaveComplete={props.onAutoSaveComplete}
       onWriteRecovery={props.onWriteRecovery}
+      isSaveInFlight={props.isSaveInFlight}
       onStartPresentation={props.onStartPresentation}
       onAgentBindingChange={props.onAgentBindingChange}
     />

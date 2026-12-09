@@ -1,8 +1,8 @@
 /**
  * Autosave makes a recovery draft redundant only when it will persist the
  * same edit within its debounce: it must be enabled for the document (saved
- * path, editable, not read-only) and no earlier autosave may still be in
- * flight. In every other case the draft is the only crash protection.
+ * path, editable, not read-only) and no save of the document, manual or
+ * automatic, may still be in flight (autosave queues behind it). In every other case the draft is the only crash protection.
  */
 export function isAutoSaveImminent(input: { autoSaveEnabled: boolean; autoSaveInFlight: boolean }): boolean {
   return input.autoSaveEnabled && !input.autoSaveInFlight;
@@ -13,6 +13,8 @@ export interface RecoveryDraftTracker {
   claim(sessionId: string, model: object): boolean;
   /** Gives a claim back after a failed write so the next attempt retries it. */
   release(sessionId: string, model: object): void;
+  /** Forgets the document's claim once its draft was deleted, so the same content can be written again. */
+  forget(sessionId: string): void;
 }
 
 /**
@@ -30,6 +32,9 @@ export function createRecoveryDraftTracker(): RecoveryDraftTracker {
     },
     release(sessionId, model) {
       if (written.get(sessionId) === model) written.delete(sessionId);
+    },
+    forget(sessionId) {
+      written.delete(sessionId);
     },
   };
 }

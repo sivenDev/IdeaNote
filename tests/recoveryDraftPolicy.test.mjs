@@ -47,3 +47,14 @@ test('a failed draft write is retried and a cleared draft can be rewritten', () 
   tracker.release('s', model);
   assert.equal(tracker.claim('s', newer), false);
 });
+
+test('forgetting a document lets the same content be written again after its draft was deleted', () => {
+  const tracker = createRecoveryDraftTracker();
+  const model = { pages: [] };
+  assert.equal(tracker.claim('s', model), true);
+  assert.equal(tracker.claim('s', model), false);
+  tracker.forget('s');
+  assert.equal(tracker.claim('s', model), true);
+  tracker.forget('other');
+  assert.equal(tracker.claim('s', model), false);
+});

@@ -588,6 +588,17 @@ export function EditorLayout({
     clearRecovery: clearRecoveryForDocument,
   } = saveFlow;
 
+  // A closed document takes its own-write record and draft bookkeeping along.
+  const trackedSessionIds = useRef(new Set<string>());
+  useEffect(() => {
+    const open = new Set<string>();
+    for (const document of state.documents) open.add(document.id);
+    for (const sessionId of trackedSessionIds.current) {
+      if (!open.has(sessionId)) saveFlow.forgetDocument(sessionId);
+    }
+    trackedSessionIds.current = open;
+  }, [saveFlow, state.documents]);
+
   const handleRegisterSnapshot = useCallback((sessionId: string, provider?: () => DocumentModel) => {
     if (provider) documentSnapshotProviders.current.set(sessionId, provider);
     else documentSnapshotProviders.current.delete(sessionId);
@@ -1064,6 +1075,7 @@ export function EditorLayout({
         readOnly: opened.readOnly,
       });
       dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: activeDocument.id, sourceModified: opened.sourceModified });
+      saveFlow.forgetDocument(activeDocument.id);
       await clearRecoveryForDocument(activeDocument);
       setHiddenExternalNotices((current) => {
         const next = new Set(current);
@@ -1073,7 +1085,7 @@ export function EditorLayout({
     } catch (error) {
       await message(`Failed to reload file: ${error instanceof Error ? error.message : String(error)}`, { title: "Reload Error", kind: "error" });
     }
-  }, [activeDocument, clearRecoveryForDocument, dispatch, state.workspace]);
+  }, [activeDocument, clearRecoveryForDocument, dispatch, saveFlow, state.workspace]);
 
   const restoreRecovery = useCallback(() => {
     if (!recoveryCandidate) return;
@@ -1382,6 +1394,7 @@ export function EditorLayout({
                   onAutoSave: handleAutoSave,
                   onAutoSaveComplete: (sessionId) => void handleAutoSaveComplete(sessionId),
                   onWriteRecovery: handleWriteRecovery,
+                  isSaveInFlight: saveQueue.isBusy,
                   onStartPresentation: handleStartPresentation,
                   onAgentBindingChange: handleAgentBindingChange,
                   documentFullPath: activeFullPath,
