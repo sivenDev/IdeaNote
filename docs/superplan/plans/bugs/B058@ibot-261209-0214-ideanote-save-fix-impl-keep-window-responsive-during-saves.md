@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "complete"
+status: "in_progress"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -236,7 +236,7 @@ Verification evidence (2026-12-09, Apple M4 Pro):
 Reopened on 2026-12-09 after the third independent review. Within the approved A/B/C scope; no format, text, or version change.
 
 **Defect:** (1) A first save or Save As with an edit in flight writes a draft at the new path; the recovery check, which runs once per draft location, then read that draft and offered it as "Unsaved recovery draft found". The prompt kept a cached copy after the draft was deleted, and Restore put that older copy back over content saved since. (2) `saveDocument` resolved `true` from a comparison made before several awaits, so an edit made in that tail was dropped by Close, a document switch, or exit. (3) Reload from disk did not take a turn in the save queue: during an in-flight Save As it loaded the old file, and the next autosave wrote that over the file Save As had just written.
-**Outcome:** A recovery draft is offered only when an earlier run of the application left it behind. Such a draft stays offered, and its file stays on disk, until the user answers; once this run has saved content of its own, the prompt reports the source as changed and Restore loads the draft for review and Save As instead of overwriting the file. Restore and Reload are serialized with the document's saves, and a caller that drops a document after saving checks again that the file holds the editor's content. Second invariant: nothing replaces newer content with older content without the user being asked.
+**Outcome:** A recovery draft is offered only when an earlier run of the application left it behind. Such a draft stays offered until the user answers, and saves do not delete its file; a recovery draft this run writes at the same location (an edit during a save longer than the draft timer, or while autosave cannot run) replaces the file, after which the prompt holds the only copy. Once this run has saved content of its own, the prompt reports the source as changed and Restore loads the draft for review and Save As instead of overwriting the file. Restore and Reload are serialized with the document's saves, and a caller that drops a document after saving checks again that the file holds the editor's content. Second invariant: nothing replaces newer content with older content without the user being asked. Correction from the fourth review: this task did not cover a file changed by another program after the draft was offered; Restore then still wrote the draft over that file. Task 8 closes it.
 **Files:**
 - Modify: `src/lib/documentSaveFlow.ts`
 - Modify: `src/components/EditorLayout.tsx`
@@ -267,6 +267,29 @@ Verification evidence (2026-12-09, Apple M4 Pro):
 - External program replaces the file, `kill -9`, reopen: File conflict was raised and the external file was not overwritten; reopening offers the draft with the source-changed text although the document was autosaved 2.5 s after opening; Restore gives x=60.
 - `p18-img5`: no native main-thread stall, every persistence command off the main thread, one draft and one save per pause. `p18-img12`: no File conflict while editing during 8 s saves; one draft and one save per pause, plus one draft for the autosave that follows opening.
 - Not exercised in the running application: P1, P1b and P2 (flow tests only), Restore or Reload during a running save, Workspace mode, the Markdown editor, Windows.
+
+## Task 8: Restore judges the document as it is when Restore runs
+
+Reopened on 2026-12-09 after the fourth independent review (verdict: approve; this item was left to the human, who decided to fix it). Within the approved A/B/C scope; no format, text, or version change.
+
+**Defect:** (1) Restore used the `sourceChanged` value computed when the draft was offered. A file replaced by another program afterwards (status `external-change` or `conflict`, a Reload of the foreign version, or a standalone rename that reset the status) was put back to `editable` and the next autosave wrote the draft over the foreign version without a conflict. Present on master. (2) "Not now" was documented as keeping the draft for the next start, but the next save deleted its file. (3) A draft of an earlier run that was still being read when this run saved or wrote a draft at the same location was deleted or replaced and never offered.
+**Outcome:** Restore decides when it takes its turn in the save queue: a reported external change, a read-only source, a file modification time that is neither the one the draft was offered against nor this run's own last write, or a foreign write found by inspecting the file at that moment all load the draft into memory, put the document into `conflict`, and require Save As. A Reload of a foreign version turns the prompt to the existing source-changed text. After "Not now" the draft file is kept through the saves of this run and through Close without saving; only a draft this run writes at the same location takes its place. While a draft location is being read, deletes and draft writes of this run at that location wait for the read in request order; the save itself does not wait.
+**Files:**
+- Modify: `src/lib/documentSaveFlow.ts`
+- Test: `tests/documentSaveFlow.test.mjs`
+
+**Change Map:**
+- `documentSaveFlow.ts`: the prompt records the modification time of the file the draft can still be saved onto and moves it along with saves that did not put this run's content there; Reload compares against it; Restore re-evaluates the document state, compares modification times, and inspects the file before leaving the document `editable`; postponed draft locations are exempt from the draft deletes of saves and Close; draft deletes and writes are ordered behind a pending read of their location, and a prompt that appears after this run already wrote the file reports the source as changed.
+
+**Verification:**
+- Red/green: the review probes N1, N1b, N2, N3, N3b and the randomized N6 fail on `0fc6aeb` and pass after the fix as behavior tests in `tests/documentSaveFlow.test.mjs`.
+- `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
+- Instrumented release build: the review sequence (reopen with a prompt, external replacement, Restore), plain `kill -9` recovery, and the third-round sequence (edit during a first save).
+
+- [ ] Restore after an external change does not overwrite the foreign version and ends in `conflict`.
+- [ ] "Not now" and a slowly read draft keep the earlier run's draft.
+
+Not changed, by decision: Restore clicked while a save of this run's own edits is still running keeps the outcome chosen in Task 7 (the draft wins); a standalone rename still resets a reported conflict to `editable` for ordinary saves (`appStoreReducer` `UPDATE_DOCUMENT_PATH`, present on master), which Restore no longer relies on but a later save can still pass.
 
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
