@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "complete"
+status: "in_progress"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -175,6 +175,42 @@ Verification evidence (2026-12-09, Apple M4 Pro):
 - Regression on the fixed build: `p18-img5` has no native main-thread stall of 100 ms or more and all write commands off the main thread, one draft per pause; `p18-img12` edited during slow saves raises no notice and saves every pause; a file replaced by another process still raises `File conflict`, keeps the external bytes, and the draft restores after `kill -9`.
 - JS main-thread stall figures could not be measured in this session: the WebView timers were aligned to 1 s (locked screen) in both builds. Under these identical conditions the before and after builds show the same numbers.
 - Not exercised in the running application: Workspace mode, Save As out of a conflict, a failing save, Windows, and the Markdown editor (covered by the flow tests where applicable).
+
+## Task 6: Never write stale content and never mark unwritten content saved
+
+Reopened on 2026-12-09 after the second independent review. Within the approved A/B/C scope; no format, text, or version change.
+
+**Defect:** (1) An autosave wrote the model captured when its timer fired. Queued behind a manual save that snapshots when it starts, it wrote older content over the newer file after the document was already marked saved. (2) The autosave completion relied on the editor's edit version and trigger key. IdeaSketch changes that replace the document without touching either (agent `reorder-page`, `delete-page` of a Page that is not active) made during an autosave were marked saved and their draft was deleted. Both leave memory newer than disk, shown as saved, without a draft.
+**Outcome:** Every save writes the editor's content at the moment it writes, and every save, manual or automatic, is settled by one rule: the document is marked saved and its draft deleted only when the editor still holds exactly the model that was written. Invariant: the editor's newest content is on disk, or the document is dirty, or a recovery draft holds it.
+**Files:**
+- Modify: `src/lib/documentSaveFlow.ts`
+- Modify: `src/lib/autoSaveAttempt.ts`
+- Modify: `src/lib/documentSaveQueue.ts`
+- Modify: `src/lib/recoveryDraftPolicy.ts`
+- Modify: `src/hooks/useAutoSave.ts`
+- Modify: `src/components/EditorLayout.tsx`
+- Modify: `src/components/IdeaSketchEditor.tsx`
+- Modify: `src/components/MarkdownEditor.tsx`
+- Modify: `src/lib/editorRegistry.tsx`
+- Test: `tests/documentSaveFlow.test.mjs`
+- Test: `tests/documentSaveQueue.test.mjs`
+- Test: `tests/recoveryDraftPolicy.test.mjs`
+- Test: `tests/standaloneAutoSave.test.mjs`
+- Test: `tests/ideaSketchEditor.test.mjs`
+
+**Change Map:**
+- `documentSaveFlow.ts`: the autosave snapshots the editor when its turn comes, right before writing, and is settled inside the save queue by the same function as the manual save; the separate completion callback is removed. Manual saves read the document's state and path when their turn comes and again after the pre-save inspection. A save whose content the last save of the same file already wrote does not write again.
+- `autoSaveAttempt.ts` / `useAutoSave.ts`: a run reports `saved`, `unsaved-edits`, or `superseded`; the hook schedules another run when the document was left dirty and nothing else would retry.
+- `documentSaveQueue.ts` / `EditorLayout.tsx`: rename, move, and trash of an open document wait for that document's saves and hold its save lane while the path changes.
+- `recoveryDraftPolicy.ts`: draft deduplication is per draft location, so a renamed document gets a draft at its new location.
+
+**Verification:**
+- Red/green: the two review scenarios in `tests/documentSaveFlow.test.mjs` fail before the fix and pass after it.
+- `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
+- Instrumented release build: edit during the first save, `p18-img5` native stalls, edit during slow saves, external modification.
+
+- [ ] Both review defects are fixed with behavior tests.
+- [ ] Every snapshot-then-await point of the save flow is audited against the invariant.
 
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
