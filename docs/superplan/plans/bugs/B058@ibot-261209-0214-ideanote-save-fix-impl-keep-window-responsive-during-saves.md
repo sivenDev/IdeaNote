@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "in_progress"
+status: "complete"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -156,8 +156,25 @@ Reopened on 2026-12-09 after independent review of Tasks 1–3. The review is wi
 - `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
 - Instrumented release build with an artificial save delay: edit during the first save of an untitled document; the document stays dirty and is saved again, the file on disk contains the edit, and a `kill -9` before the follow-up save offers the edit as a recovery draft. Re-run the `p18-img5` stall measurement, the edit-during-slow-save scenario, and the external-modification scenario.
 
-- [ ] Edits made during a manual save, first save, or Save As stay dirty and protected.
-- [ ] Review suggestions handled; earlier results not regressed.
+- [x] Edits made during a manual save, first save, or Save As stay dirty and protected.
+- [x] Review suggestions handled; earlier results not regressed.
+
+Decisions:
+- `saveDocument` resolves `false` when edits arrived during the save, so close, exit, and document-switch flows that asked for a save do not proceed with unsaved content.
+- When the content changed during the save, the flow always writes one draft of the newer content against the saved file (new path, new modification time). A draft written earlier names the old path or the replaced modification time and would be classified as invalid or source-changed on restore.
+- Queue keys: the frontend serializes invokes per raw path string and the native queue per canonical path. Two spellings of one file can only come from two different document sessions; their saves are independent requests whose relative order carries no meaning, the native lane still prevents overlap for an existing file, and the second save is stopped by the external-change inspection. For a file that does not exist yet the native key falls back to the raw path, but each write is atomic (staged file plus rename). No reachable defect was found, so the keys are unchanged.
+- Not changed: after a manual save that persisted everything, an autosave that was already queued still writes the same content once more (same behavior as before this task).
+
+Verification evidence (2026-12-09, Apple M4 Pro):
+- Red/green: on the behavior-preserving extraction (`b2c8951`) `tests/documentSaveFlow.test.mjs` fails 8 of 12; with the fix all 12 pass. The tests run the real save flow, reducer, save queue, draft tracker, and conflict classification against a simulated disk and editor.
+- `npm run build` passed; `cd src-tauri && cargo test` passed (188 tests); `node --test --test-concurrency=1 tests/*.test.mjs`: 728 tests, 723 passed, 4 skipped, 1 failed (the unrelated `tests/recentFiles.test.mjs` "Recents sort by opened time…" baseline failure).
+- Instrumented release builds of `bafb394` (before) and of this fix, 6 s artificial `save_file` delay, untitled document, edit 1.5 s into the first save:
+  - Before: after the save the document is shown as saved with x=3 in memory and x=0 on disk, no follow-up save, no draft; after `kill -9` the reopened file has x=0 and no recovery prompt.
+  - After: the document stays dirty, the follow-up autosave writes x=3 to disk and it becomes clean with no draft left; with `kill -9` right after the manual save the disk has x=0, one draft for the saved path holds x=3, and the reopened file offers the draft and restores x=3.
+  - Cmd+S on a saved document with an edit during the save: stays dirty after the manual save, then the queued autosave persists it.
+- Regression on the fixed build: `p18-img5` has no native main-thread stall of 100 ms or more and all write commands off the main thread, one draft per pause; `p18-img12` edited during slow saves raises no notice and saves every pause; a file replaced by another process still raises `File conflict`, keeps the external bytes, and the draft restores after `kill -9`.
+- JS main-thread stall figures could not be measured in this session: the WebView timers were aligned to 1 s (locked screen) in both builds. Under these identical conditions the before and after builds show the same numbers.
+- Not exercised in the running application: Workspace mode, Save As out of a conflict, a failing save, Windows, and the Markdown editor (covered by the flow tests where applicable).
 
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
