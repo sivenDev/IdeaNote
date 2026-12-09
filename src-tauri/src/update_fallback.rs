@@ -5,7 +5,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use url::Url;
 
 const OFFICIAL_MANIFEST_ENDPOINT: &str =
-    "https://github.com/sivenDev/IdeaSlide/releases/latest/download/latest.json";
+    "https://github.com/sivenDev/IdeaNote/releases/latest/download/latest.json";
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,7 +152,7 @@ mod tests {
     fn official_endpoint_is_the_canonical_github_manifest() {
         assert_eq!(
             OFFICIAL_MANIFEST_ENDPOINT,
-            "https://github.com/sivenDev/IdeaSlide/releases/latest/download/latest.json"
+            "https://github.com/sivenDev/IdeaNote/releases/latest/download/latest.json"
         );
         assert_eq!(UPDATE_TIMEOUT.as_secs(), 30);
     }

@@ -48,7 +48,7 @@ jobs:
                 '',
                 '1. **Right-click** the app → **Open** → click **Open** in the dialog',
                 '2. Or go to **System Settings → Privacy & Security** → scroll down and click **Open Anyway**',
-                '3. Or run in Terminal: `xattr -cr /Applications/IdeaSlide.app`',
+                '3. Or run in Terminal: `xattr -cr /Applications/IdeaNote.app`',
                 '',
                 'This is only needed once. After that the app opens normally.',
                 '',
@@ -257,10 +257,10 @@ jobs:
                 return;
               }
               const updaterUrl = new URL(entry.url);
-              const expectedPathPrefix = `/sivenDev/IdeaSlide/releases/download/${tag}/`;
+              const expectedPathPrefix = `/sivenDev/IdeaNote/releases/download/${tag}/`;
               const decodedPath = decodeURIComponent(updaterUrl.pathname);
               if (updaterUrl.origin !== 'https://github.com' || !decodedPath.startsWith(expectedPathPrefix)) {
-                core.setFailed(`Updater URL for ${platform} is not an IdeaSlide GitHub Release asset.`);
+                core.setFailed(`Updater URL for ${platform} is not an IdeaNote GitHub Release asset.`);
                 return;
               }
               const updaterAssetName = decodedPath.slice(expectedPathPrefix.length);

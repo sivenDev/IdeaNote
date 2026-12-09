@@ -1,6 +1,6 @@
 export const APP_DESTINATIONS = {
-  repository: "https://github.com/sivenDev/IdeaSlide",
-  releases: "https://github.com/sivenDev/IdeaSlide/releases",
+  repository: "https://github.com/sivenDev/IdeaNote",
+  releases: "https://github.com/sivenDev/IdeaNote/releases",
 } as const;
 
 export type AppDestination = keyof typeof APP_DESTINATIONS;

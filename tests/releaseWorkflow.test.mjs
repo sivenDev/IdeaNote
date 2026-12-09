@@ -54,8 +54,8 @@ test('stable tag releases publish only after every signed updater target is comp
   assert.equal(parsedConfig.bundle.createUpdaterArtifacts, true);
   assert.match(parsedConfig.plugins.updater.pubkey, /^[A-Za-z0-9+/=]+$/);
   assert.deepEqual(parsedConfig.plugins.updater.endpoints, [
-    'https://gh-proxy.com/https://github.com/sivenDev/IdeaSlide/releases/latest/download/latest-cn.json',
-    'https://github.com/sivenDev/IdeaSlide/releases/latest/download/latest.json',
+    'https://gh-proxy.com/https://github.com/sivenDev/IdeaNote/releases/latest/download/latest-cn.json',
+    'https://github.com/sivenDev/IdeaNote/releases/latest/download/latest.json',
   ]);
   assert.deepEqual(parsedCapability.windows, ['main']);
   assert.ok(parsedCapability.permissions.includes('updater:default'));
