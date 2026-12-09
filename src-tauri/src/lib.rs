@@ -1,6 +1,7 @@
 mod agent;
 mod commands;
 pub(crate) mod document_formats;
+mod persistence_queue;
 mod provider_probe;
 mod recent_files;
 mod recovery;
@@ -65,6 +66,7 @@ pub fn run() {
         .manage(workspace_agent::WorkspaceAgentHost::default())
         .manage(PreviewRendererReady(preview_renderer_ready_flag))
         .manage(workspace_watcher::WorkspaceWatcherState::default())
+        .manage(persistence_queue::PersistenceQueue::default())
         .invoke_handler(tauri::generate_handler![
             commands::create_file,
             commands::open_file,
@@ -163,6 +165,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(move |app_handle, event| {
+            // Saves run on background workers; let the ones in flight finish
+            // so quitting cannot abandon a half-written staging file.
+            if let RunEvent::Exit = &event {
+                if let Some(queue) = app_handle.try_state::<persistence_queue::PersistenceQueue>()
+                {
+                    queue.drain();
+                }
+            }
             #[cfg(target_os = "macos")]
             if let RunEvent::Opened { urls } = &event {
                 for url in urls {

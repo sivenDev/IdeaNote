@@ -284,7 +284,7 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(10));
 
-        commands::open_file(scene_path_string.clone()).unwrap();
+        tauri::async_runtime::block_on(commands::open_file(scene_path_string.clone())).unwrap();
 
         let recent_files = get_recent_files().unwrap();
         assert_eq!(recent_files.len(), 1);
