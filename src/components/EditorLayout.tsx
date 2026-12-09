@@ -51,9 +51,8 @@ import {
   WORKSPACE_PANEL_MIN_WIDTH,
   clampWorkspacePanelWidth,
 } from "../lib/panelSizing";
-import { classifyRecoveryDraft, recoveryScopeForDocument, type RecoveryDraft } from "../lib/recovery";
 import { createDocumentSaveQueue } from "../lib/documentSaveQueue";
-import { createDocumentSaveFlow } from "../lib/documentSaveFlow";
+import { createDocumentSaveFlow, type RecoveryPromptState } from "../lib/documentSaveFlow";
 import { createRecoveryDraftTracker } from "../lib/recoveryDraftPolicy";
 import {
   classifyInspectedDocument,
@@ -202,7 +201,7 @@ export function EditorLayout({
   const [navigationLoading, setNavigationLoading] = useState(true);
   const [navigationError, setNavigationError] = useState<string>();
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [recoveryCandidate, setRecoveryCandidate] = useState<{ sessionId: string; draft: RecoveryDraft; sourceChanged: boolean }>();
+  const [recoveryCandidate, setRecoveryCandidate] = useState<RecoveryPromptState>();
   const {
     unsavedChangesDialog,
     requestUnsavedChangesDecision,
@@ -213,7 +212,6 @@ export function EditorLayout({
   const standaloneWritesInProgress = useRef(new Map<string, number>());
   const standaloneExpectedModified = useRef(new Map<string, string>());
   const saveQueue = useRef(createDocumentSaveQueue()).current;
-  const checkedRecoveryKeys = useRef(new Set<string>());
   const workspaceAgentGeneration = useRef({ key: "", value: 0 });
   const agentDefaultApplied = useRef(false);
   const closeInProgress = useRef(false);
@@ -558,28 +556,6 @@ export function EditorLayout({
     };
   }, [dispatch]);
 
-  useEffect(() => {
-    if (!activeDocument?.model || !["editable", "read-only", "external-change", "conflict", "missing", "root-missing"].includes(activeDocument.status)) return;
-    const scope = recoveryScopeForDocument(activeDocument, state.workspace?.root);
-    if (!scope) return;
-    const key = JSON.stringify(scope);
-    if (checkedRecoveryKeys.current.has(key)) return;
-    checkedRecoveryKeys.current.add(key);
-    let cancelled = false;
-    loadRecoveryDraft(scope).then((draft) => {
-      if (cancelled || !draft) return;
-      const classification = classifyRecoveryDraft(draft, activeDocument);
-      if (classification !== "invalid") {
-        setRecoveryCandidate({
-          sessionId: activeDocument.id,
-          draft,
-          sourceChanged: classification === "source-changed",
-        });
-      }
-    }).catch((error) => console.warn("Recovery draft could not be loaded:", error));
-    return () => { cancelled = true; };
-  }, [activeDocument, state.workspace?.root]);
-
   // The save flow lives outside React; it reads the latest state through refs
   // so its callbacks keep a stable identity for editor timers.
   const saveFlowCollaborators = useRef({ inspectDocumentTarget, refreshNavigation });
@@ -596,11 +572,26 @@ export function EditorLayout({
     saveWorkspaceDocument,
     saveStandaloneDocument: saveStandaloneDocumentWithTracking,
     chooseSavePath: chooseStandaloneSavePath,
+    loadRecoveryDraft,
     writeRecoveryDraft,
     deleteRecoveryDraft,
     notify: (text, options) => message(text, options),
     addRecentFile,
     refreshNavigation: () => saveFlowCollaborators.current.refreshNavigation(),
+    showRecoveryPrompt: setRecoveryCandidate,
+    readDocument: (document) => {
+      const workspace = latestWorkspace.current;
+      return document.mode === "workspace" && workspace
+        ? openWorkspaceDocument(workspace.root, document.filePath)
+        : openStandaloneDocument(document.filePath);
+    },
+    confirmReload: () => ask("Reload from disk and discard the unsaved in-memory edits?", {
+      title: "Reload Changed File",
+      kind: "warning",
+      okLabel: "Reload",
+      cancelLabel: "Cancel",
+    }),
+    afterRender: () => new Promise<void>((resolve) => { window.setTimeout(resolve, 0); }),
   }), [dispatch, saveQueue, saveStandaloneDocumentWithTracking]);
   const {
     saveDocument,
@@ -608,6 +599,12 @@ export function EditorLayout({
     writeRecovery: handleWriteRecovery,
     clearRecovery: clearRecoveryForDocument,
   } = saveFlow;
+
+  // A draft left by an earlier run is looked for once per draft location.
+  useEffect(() => {
+    if (!activeDocument?.model || !["editable", "read-only", "external-change", "conflict", "missing", "root-missing"].includes(activeDocument.status)) return;
+    void saveFlow.checkRecovery(activeDocument);
+  }, [activeDocument, saveFlow, state.workspace?.root]);
 
   // A closed document takes its own-write record and draft bookkeeping along.
   const trackedSessionIds = useRef(new Set<string>());
@@ -634,8 +631,10 @@ export function EditorLayout({
 
   const prepareActiveDocumentTransition = useCallback(async (): Promise<boolean> => {
     flushActiveDocumentSnapshot();
-    return saveDirtyDocumentBeforeTransition(activeDocument, saveDocument);
-  }, [activeDocument, flushActiveDocumentSnapshot, saveDocument]);
+    if (!await saveDirtyDocumentBeforeTransition(activeDocument, saveDocument)) return false;
+    // The document is about to be replaced: it must still be saved now.
+    return !activeDocument?.isDirty || saveFlow.isContentSaved(activeDocument.id);
+  }, [activeDocument, flushActiveDocumentSnapshot, saveDocument, saveFlow]);
 
   const handleOpenDocumentLink = useCallback(async (href: string) => {
     if (!activeDocument) return;
@@ -701,7 +700,8 @@ export function EditorLayout({
         "closing",
       );
       if (decision === "save") {
-        if (!await saveDocument(document)) return false;
+        // Checked again right before the document is dropped.
+        if (!await saveDocument(document) || !saveFlow.isContentSaved(sessionId)) return false;
       } else if (decision === "discard") {
         await clearRecoveryForDocument(document);
       } else {
@@ -710,9 +710,10 @@ export function EditorLayout({
     }
     dispatch({ type: "CLOSE_DOCUMENT", sessionId });
     return true;
-  }, [clearRecoveryForDocument, dispatch, requestUnsavedChangesDecision, saveDocument, state.documents]);
+  }, [clearRecoveryForDocument, dispatch, requestUnsavedChangesDecision, saveDocument, saveFlow, state.documents]);
 
   const confirmSessionExit = useCallback(async (): Promise<boolean> => {
+    const saved: string[] = [];
     const result = await resolveDirtyDocumentsSequentially(
       state.documents,
       state.activeSessionId,
@@ -721,15 +722,22 @@ export function EditorLayout({
           document.displayName || "Untitled.is",
           "leaving",
         );
-        if (decision === "save") return await saveDocument(document) ? "saved" : "cancelled";
+        if (decision === "save") {
+          if (!await saveDocument(document)) return "cancelled";
+          saved.push(document.id);
+          return "saved";
+        }
         if (decision === "discard") return "discarded";
         return "cancelled";
       },
     );
     if (!result.proceed) return false;
+    // A document saved earlier in this sequence may have been edited while
+    // the later ones were being resolved.
+    if (!saved.every(saveFlow.isContentSaved)) return false;
     await Promise.all(result.discarded.map(clearRecoveryForDocument));
     return true;
-  }, [clearRecoveryForDocument, requestUnsavedChangesDecision, saveDocument, state.activeSessionId, state.documents]);
+  }, [clearRecoveryForDocument, requestUnsavedChangesDecision, saveDocument, saveFlow, state.activeSessionId, state.documents]);
 
   const handleImportInWorkspace = useCallback(async (root: string, parentPath = "") => {
     if (!await confirmSessionExit()) return;
@@ -1086,70 +1094,14 @@ export function EditorLayout({
 
   const handleReloadActiveDocument = useCallback(async () => {
     if (!activeDocument) return;
-    if (activeDocument.isDirty) {
-      const reload = await ask("Reload from disk and discard the unsaved in-memory edits?", {
-        title: "Reload Changed File",
-        kind: "warning",
-        okLabel: "Reload",
-        cancelLabel: "Cancel",
-      });
-      if (!reload) return;
-    }
-    try {
-      const opened = activeDocument.mode === "workspace" && state.workspace
-        ? await openWorkspaceDocument(state.workspace.root, activeDocument.filePath)
-        : await openStandaloneDocument(activeDocument.filePath);
-      if (opened.status !== "editable") return;
-      dispatch({
-        type: "SET_DOCUMENT_MODEL",
-        sessionId: activeDocument.id,
-        model: opened.model,
-        status: opened.readOnly ? "read-only" : "editable",
-        sourceModified: opened.sourceModified,
-        readOnly: opened.readOnly,
-      });
-      dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: activeDocument.id, sourceModified: opened.sourceModified });
-      saveFlow.forgetDocument(activeDocument.id);
-      await clearRecoveryForDocument(activeDocument);
-      setHiddenExternalNotices((current) => {
-        const next = new Set(current);
-        next.delete(activeDocument.id);
-        return next;
-      });
-    } catch (error) {
-      await message(`Failed to reload file: ${error instanceof Error ? error.message : String(error)}`, { title: "Reload Error", kind: "error" });
-    }
-  }, [activeDocument, clearRecoveryForDocument, dispatch, saveFlow, state.workspace]);
-
-  const restoreRecovery = useCallback(() => {
-    if (!recoveryCandidate) return;
-    const document = state.documents.find((candidate) => candidate.id === recoveryCandidate.sessionId);
-    const needsSaveAs = recoveryCandidate.sourceChanged || Boolean(document?.readOnly);
-    dispatch({
-      type: "SET_DOCUMENT_MODEL",
-      sessionId: recoveryCandidate.sessionId,
-      model: recoveryCandidate.draft.model,
-      status: needsSaveAs ? "conflict" : "editable",
-      readOnly: false,
+    const sessionId = activeDocument.id;
+    await saveFlow.reloadDocument(sessionId);
+    setHiddenExternalNotices((current) => {
+      const next = new Set(current);
+      next.delete(sessionId);
+      return next;
     });
-    if (needsSaveAs) {
-      dispatch({
-        type: "SET_DOCUMENT_STATUS",
-        sessionId: recoveryCandidate.sessionId,
-        status: "conflict",
-        message: "The recovery draft differs from the current or read-only source. Review it and use Save As to avoid overwriting the source.",
-      });
-    }
-    dispatch({ type: "MARK_DOCUMENT_DIRTY", sessionId: recoveryCandidate.sessionId });
-    setRecoveryCandidate(undefined);
-  }, [dispatch, recoveryCandidate, state.documents]);
-
-  const discardRecovery = useCallback(async () => {
-    if (!recoveryCandidate) return;
-    const document = state.documents.find((candidate) => candidate.id === recoveryCandidate.sessionId);
-    if (document) await clearRecoveryForDocument(document);
-    setRecoveryCandidate(undefined);
-  }, [clearRecoveryForDocument, recoveryCandidate, state.documents]);
+  }, [activeDocument, saveFlow]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -1397,9 +1349,9 @@ export function EditorLayout({
               <RecoveryPrompt
                 draft={recoveryCandidate.draft}
                 sourceChanged={recoveryCandidate.sourceChanged}
-                onRestore={restoreRecovery}
-                onDiscard={() => void discardRecovery()}
-                onCancel={() => setRecoveryCandidate(undefined)}
+                onRestore={() => void saveFlow.restoreRecovery(activeDocument.id)}
+                onDiscard={() => void saveFlow.discardRecovery(activeDocument.id)}
+                onCancel={() => saveFlow.postponeRecovery(activeDocument.id)}
               />
             )}
             <div className="min-h-0 flex-1 overflow-hidden">

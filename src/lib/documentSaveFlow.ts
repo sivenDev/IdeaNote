@@ -4,7 +4,21 @@ import type { DocumentSaveQueue } from "./documentSaveQueue.ts";
 import type { AutoSaveOutcome } from "./autoSaveAttempt.ts";
 import type { RecoveryDraftTracker } from "./recoveryDraftPolicy.ts";
 import { normalizeDocumentPath } from "./documentSession.ts";
-import { createRecoveryDraft, recoveryScopeForDocument, type RecoveryDraft, type RecoveryScope } from "./recovery.ts";
+import { classifyRecoveryDraft, createRecoveryDraft, recoveryScopeForDocument, type RecoveryDraft, type RecoveryScope } from "./recovery.ts";
+
+/** A recovery draft left by an earlier run of the application, offered to the user. */
+export interface RecoveryPromptState {
+  sessionId: string;
+  draft: RecoveryDraft;
+  sourceChanged: boolean;
+}
+
+export interface ReloadedDocument {
+  status: DocumentSession["status"];
+  model?: DocumentModel;
+  readOnly?: boolean;
+  sourceModified?: string;
+}
 
 /** Everything the save flow needs from the application shell and the desktop boundary. */
 export interface DocumentSaveFlowHost {
@@ -22,11 +36,24 @@ export interface DocumentSaveFlowHost {
   saveWorkspaceDocument(root: string, path: string, model: DocumentModel): Promise<{ sourceModified?: string; metadataError?: string | null }>;
   saveStandaloneDocument(document: DocumentSession, model: DocumentModel, path?: string): Promise<{ modified?: string | null }>;
   chooseSavePath(defaultName: string, fileType: string): Promise<string | null | undefined>;
+  loadRecoveryDraft(scope: RecoveryScope): Promise<RecoveryDraft | null | undefined>;
   writeRecoveryDraft(scope: RecoveryScope, draft: RecoveryDraft): Promise<void>;
   deleteRecoveryDraft(scope: RecoveryScope): Promise<void>;
   notify(text: string, options: { title: string; kind: "warning" | "error" }): Promise<unknown>;
   addRecentFile(path: string): Promise<unknown>;
   refreshNavigation(): Promise<unknown>;
+  /** Shows the recovery prompt, or hides it when called without one. */
+  showRecoveryPrompt(prompt: RecoveryPromptState | undefined): void;
+  /** Reads the document's file again for a reload from disk. */
+  readDocument(document: DocumentSession): Promise<ReloadedDocument>;
+  /** Asks whether a reload may discard unsaved edits. */
+  confirmReload(): Promise<boolean>;
+  /**
+   * Resolves once the store and the mounted editor had a chance to pick up
+   * dispatched actions. An editor adopts a replaced model only when the
+   * application renders again; until then its snapshot is the old content.
+   */
+  afterRender(): Promise<void>;
 }
 
 export interface DocumentSaveFlow {
@@ -37,6 +64,11 @@ export interface DocumentSaveFlow {
    */
   saveDocument(document: DocumentSession, forceSaveAs?: boolean): Promise<boolean>;
   /**
+   * Whether the file still holds what the editor holds, for a caller that is
+   * about to drop a document it saved a moment ago.
+   */
+  isContentSaved(sessionId: string): boolean;
+  /**
    * Autosave. Writes what the editor holds when the save's turn comes and
    * settles it like a manual save. `model` is only the fallback for a
    * document whose editor is no longer mounted.
@@ -44,8 +76,21 @@ export interface DocumentSaveFlow {
   autoSave(sessionId: string, model: DocumentModel): Promise<AutoSaveOutcome>;
   writeRecovery(sessionId: string, model: DocumentModel): Promise<void>;
   clearRecovery(document: DocumentSession): Promise<void>;
-  /** Drops the per-document bookkeeping after a reload from disk or when the document closes. */
+  /** Drops the per-document bookkeeping when the document closes. */
   forgetDocument(sessionId: string): void;
+  /**
+   * Looks once per draft location for a draft left by an earlier run and
+   * offers it. A draft this run wrote itself is never offered.
+   */
+  checkRecovery(document: DocumentSession): Promise<void>;
+  /** Replaces the document's content with the offered draft. */
+  restoreRecovery(sessionId: string): Promise<boolean>;
+  /** Deletes the offered draft. */
+  discardRecovery(sessionId: string): Promise<void>;
+  /** Hides the prompt and keeps the draft for the next start. */
+  postponeRecovery(sessionId: string): void;
+  /** Reload from disk, serialized with the document's saves. */
+  reloadDocument(sessionId: string): Promise<void>;
 }
 
 const SAVE_BLOCKING_STATUSES = ["external-change", "conflict", "missing", "read-only", "root-missing"];
@@ -54,6 +99,11 @@ interface CompletedSave {
   model: DocumentModel;
   mode: DocumentSession["mode"];
   filePath: string;
+}
+
+interface PendingRecoveryPrompt extends RecoveryPromptState {
+  /** What the editor held when the draft was offered. */
+  baseline: DocumentModel | undefined;
 }
 
 /**
@@ -65,16 +115,49 @@ interface CompletedSave {
  * dirty, or a recovery draft holds it. Every step that awaits therefore
  * reads the document state, path and editor content again afterwards
  * instead of trusting what it read before.
+ *
+ * Second invariant: nothing replaces newer content with older content
+ * without the user being asked. Reload and Restore therefore take their turn
+ * in the document's save queue, and a recovery draft is only ever offered
+ * when an earlier run of the application left it behind.
  */
 export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSaveFlow {
   // What the last successful save of each document wrote, and where.
   const completedSaves = new Map<string, CompletedSave>();
 
+  // Draft locations already examined for a draft from an earlier run, and
+  // locations whose draft this run wrote or deleted itself. Whatever is at
+  // an own location is not a leftover of a crash.
+  const checkedLocations = new Set<string>();
+  const ownLocations = new Set<string>();
+  let recoveryPrompt: PendingRecoveryPrompt | undefined;
+
+  const locationOf = (scope: RecoveryScope | undefined): string | undefined => scope && JSON.stringify(scope);
+  const markOwnLocation = (scope: RecoveryScope | undefined): void => {
+    const location = locationOf(scope);
+    if (!location) return;
+    ownLocations.add(location);
+    checkedLocations.add(location);
+  };
+
+  const hideRecoveryPrompt = (sessionId: string): void => {
+    if (recoveryPrompt?.sessionId !== sessionId) return;
+    recoveryPrompt = undefined;
+    host.showRecoveryPrompt(undefined);
+  };
+
+  const deleteDraftAt = async (scope: RecoveryScope | undefined): Promise<void> => {
+    if (!scope) return;
+    markOwnLocation(scope);
+    await host.deleteRecoveryDraft(scope).catch((error) => console.warn("Failed to clear recovery draft:", error));
+  };
+
   const clearRecovery = async (document: DocumentSession): Promise<void> => {
-    // The draft is gone, so the same content must be writable again.
+    // The draft is gone, so the same content must be writable again, and a
+    // prompt that offers the deleted draft has nothing left to restore.
     host.recoveryDrafts.forget(document.id);
-    const scope = recoveryScopeForDocument(document, host.getWorkspace()?.root);
-    if (scope) await host.deleteRecoveryDraft(scope).catch((error) => console.warn("Failed to clear recovery draft:", error));
+    hideRecoveryPrompt(document.id);
+    await deleteDraftAt(recoveryScopeForDocument(document, host.getWorkspace()?.root));
   };
 
   // Identical content is written once per draft location: editor models are
@@ -84,6 +167,7 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     if (!scope) return;
     const location = JSON.stringify(scope);
     if (!host.recoveryDrafts.claim(document.id, model, location)) return;
+    markOwnLocation(scope);
     try {
       await host.writeRecoveryDraft(scope, createRecoveryDraft(document, model));
     } catch (error) {
@@ -118,20 +202,35 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
   ): Promise<boolean> => {
     const { savedPath } = options;
     const current = currentModel(document.id) ?? savedModel;
+    // A draft from an earlier run that is still being offered stays, with
+    // its prompt, across a save of the content the document was opened
+    // with: that save puts nothing newer than the draft on disk. Once edits
+    // of this run are saved, the draft is older than the file and goes.
+    const keepsOfferedDraft = recoveryPrompt?.sessionId === document.id
+      && recoveryPrompt.baseline === savedModel
+      && !document.isDirty;
     const saved: DocumentSession = savedPath === undefined
       ? { ...document, sourceModified: sourceModified ?? document.sourceModified }
       : { ...document, mode: "standalone", filePath: normalizeDocumentPath(savedPath), sourceModified };
     completedSaves.set(document.id, { model: savedModel, mode: saved.mode, filePath: saved.filePath });
+    const previousScope = recoveryScopeForDocument(document, host.getWorkspace()?.root);
+    const savedScope = recoveryScopeForDocument(saved, host.getWorkspace()?.root);
     if (savedPath !== undefined) {
+      // The file at the new path is this save's own. A draft found there is
+      // either the one written below or belongs to a file that was just
+      // replaced; neither is a crash leftover of this document. Marked
+      // before the store learns the path, which is what triggers the check.
+      if (locationOf(savedScope) !== locationOf(previousScope)) markOwnLocation(savedScope);
       host.dispatch({ type: "UPDATE_DOCUMENT_PATH", sessionId: document.id, filePath: savedPath, mode: "standalone" });
     }
     if (current === savedModel) {
       host.dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId: document.id, sourceModified });
-      await clearRecovery(document);
+      if (!keepsOfferedDraft) await clearRecovery(document);
       return true;
     }
     host.dispatch({ type: "SET_DOCUMENT_SOURCE_MODIFIED", sessionId: document.id, sourceModified });
     host.dispatch({ type: "MARK_DOCUMENT_DIRTY", sessionId: document.id });
+    if (!keepsOfferedDraft) hideRecoveryPrompt(document.id);
     // An autosave leaves the existing draft alone: the editor's draft timer
     // wrote one while the save was in flight, and the next autosave follows.
     if (!options.draftNewerContent) return false;
@@ -139,8 +238,6 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     // replaced modification time and would not restore cleanly onto the
     // saved file. Write the newer content against what is on disk now.
     host.recoveryDrafts.forget(document.id);
-    const previousScope = recoveryScopeForDocument(document, host.getWorkspace()?.root);
-    const savedScope = recoveryScopeForDocument(saved, host.getWorkspace()?.root);
     try {
       await writeRecoveryFor(saved, current);
     } catch (error) {
@@ -148,10 +245,13 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
       console.warn("Recovery draft could not be written after saving:", error);
       return false;
     }
-    if (previousScope && JSON.stringify(previousScope) !== JSON.stringify(savedScope)) {
-      await host.deleteRecoveryDraft(previousScope).catch((error) => console.warn("Failed to clear recovery draft:", error));
-    }
+    if (locationOf(previousScope) !== locationOf(savedScope) && !keepsOfferedDraft) await deleteDraftAt(previousScope);
     return false;
+  };
+
+  const isContentSaved = (sessionId: string): boolean => {
+    const completed = completedSaves.get(sessionId);
+    return Boolean(completed) && completed?.model === currentModel(sessionId);
   };
 
   const saveDocument = async (requested: DocumentSession, forceSaveAs = false): Promise<boolean> => {
@@ -199,7 +299,8 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
           if (result.metadataError) {
             await host.notify(`The document was saved, but Workspace state could not be saved: ${result.metadataError}`, { title: "Workspace State Warning", kind: "warning" });
           }
-          return settled;
+          // The user may have edited during the awaits after the comparison.
+          return settled && isContentSaved(sessionId);
         }
         let path = forceSaveAs ? "" : document.filePath;
         if (!path) path = await host.chooseSavePath(document.displayName || "Untitled.is", initialModel.type) ?? "";
@@ -219,7 +320,8 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
           });
         }
         await host.refreshNavigation();
-        return settled;
+        // The user may have edited during the awaits after the comparison.
+        return settled && isContentSaved(sessionId);
       } catch (cause) {
         // The save did not happen, so the draft is the only crash protection
         // for whatever the editor holds now.
@@ -299,11 +401,142 @@ export function createDocumentSaveFlow(host: DocumentSaveFlowHost): DocumentSave
     return outcome.status === "completed" ? outcome.value : "superseded";
   };
 
-  const forgetDocument = (sessionId: string): void => {
+  const forgetBookkeeping = (sessionId: string): void => {
     host.saveQueue.forget(sessionId);
     host.recoveryDrafts.forget(sessionId);
     completedSaves.delete(sessionId);
   };
 
-  return { saveDocument, autoSave, writeRecovery, clearRecovery, forgetDocument };
+  const forgetDocument = (sessionId: string): void => {
+    forgetBookkeeping(sessionId);
+    hideRecoveryPrompt(sessionId);
+  };
+
+  const checkRecovery = async (document: DocumentSession): Promise<void> => {
+    const scope = recoveryScopeForDocument(document, host.getWorkspace()?.root);
+    const location = locationOf(scope);
+    if (!scope || !location || checkedLocations.has(location)) return;
+    checkedLocations.add(location);
+    let draft: RecoveryDraft | null | undefined;
+    try {
+      draft = await host.loadRecoveryDraft(scope);
+    } catch (error) {
+      console.warn("Recovery draft could not be loaded:", error);
+      return;
+    }
+    if (!draft) return;
+    // This run wrote or deleted the draft while it was being read.
+    if (ownLocations.has(location)) return;
+    const current = host.getDocument(document.id);
+    if (!current || locationOf(recoveryScopeForDocument(current, host.getWorkspace()?.root)) !== location) return;
+    const classification = classifyRecoveryDraft(draft, current);
+    if (classification === "invalid") return;
+    recoveryPrompt = {
+      sessionId: current.id,
+      draft,
+      sourceChanged: classification === "source-changed",
+      baseline: currentModel(current.id),
+    };
+    host.showRecoveryPrompt({ sessionId: current.id, draft, sourceChanged: recoveryPrompt.sourceChanged });
+  };
+
+  /**
+   * Waits until the store shows `model` and the editor had a render to adopt
+   * it. A save that takes its turn earlier would snapshot the editor's
+   * previous content and write that.
+   */
+  const waitForAdoptedModel = async (sessionId: string, model: DocumentModel): Promise<void> => {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const document = host.getDocument(sessionId);
+      if (!document || document.model === model) break;
+      await host.afterRender();
+    }
+    await host.afterRender();
+  };
+
+  const restoreRecovery = async (sessionId: string): Promise<boolean> => {
+    if (recoveryPrompt?.sessionId !== sessionId) return false;
+    // The user chose the draft now; a save that is still running does not
+    // take that choice back. The draft cannot be this run's own, so it is
+    // never an older copy of what this run saved.
+    const { draft, sourceChanged } = recoveryPrompt;
+    hideRecoveryPrompt(sessionId);
+    return host.saveQueue.runExclusive([sessionId], async () => {
+      const document = host.getDocument(sessionId);
+      if (!document) return false;
+      const needsSaveAs = sourceChanged || Boolean(document.readOnly);
+      host.dispatch({
+        type: "SET_DOCUMENT_MODEL",
+        sessionId,
+        model: draft.model,
+        status: needsSaveAs ? "conflict" : "editable",
+        readOnly: false,
+      });
+      if (needsSaveAs) {
+        host.dispatch({
+          type: "SET_DOCUMENT_STATUS",
+          sessionId,
+          status: "conflict",
+          message: "The recovery draft differs from the current or read-only source. Review it and use Save As to avoid overwriting the source.",
+        });
+      }
+      host.dispatch({ type: "MARK_DOCUMENT_DIRTY", sessionId });
+      await waitForAdoptedModel(sessionId, draft.model);
+      return true;
+    });
+  };
+
+  const discardRecovery = async (sessionId: string): Promise<void> => {
+    if (recoveryPrompt?.sessionId !== sessionId) return;
+    const document = host.getDocument(sessionId);
+    if (document) await clearRecovery(document);
+    else hideRecoveryPrompt(sessionId);
+  };
+
+  const postponeRecovery = (sessionId: string): void => hideRecoveryPrompt(sessionId);
+
+  const reloadDocument = async (sessionId: string): Promise<void> => {
+    const requested = host.getDocument(sessionId);
+    if (!requested) return;
+    let confirmed = false;
+    if (requested.isDirty) {
+      confirmed = await host.confirmReload();
+      if (!confirmed) return;
+    }
+    // A save that is still writing finishes first. It may move the document
+    // (Save As) or mark it saved, so the state is read again afterwards and
+    // the reload applies to the file the document belongs to then. Saves
+    // that are waiting run after the reloaded content is in the editor.
+    await host.saveQueue.runExclusive([sessionId], async () => {
+      const document = host.getDocument(sessionId);
+      if (!document || !document.filePath) return;
+      // Edits made while waiting are not discarded without asking.
+      if (document.isDirty && !confirmed && !await host.confirmReload()) return;
+      try {
+        const opened = await host.readDocument(document);
+        if (opened.status !== "editable" || !opened.model) return;
+        if (!host.getDocument(sessionId)) return;
+        host.dispatch({
+          type: "SET_DOCUMENT_MODEL",
+          sessionId,
+          model: opened.model,
+          status: opened.readOnly ? "read-only" : "editable",
+          sourceModified: opened.sourceModified,
+          readOnly: opened.readOnly,
+        });
+        host.dispatch({ type: "MARK_DOCUMENT_SAVED", sessionId, sourceModified: opened.sourceModified });
+        forgetBookkeeping(sessionId);
+        completedSaves.set(sessionId, { model: opened.model, mode: document.mode, filePath: document.filePath });
+        await clearRecovery(document);
+        await waitForAdoptedModel(sessionId, opened.model);
+      } catch (error) {
+        await host.notify(`Failed to reload file: ${error instanceof Error ? error.message : String(error)}`, { title: "Reload Error", kind: "error" });
+      }
+    });
+  };
+
+  return {
+    saveDocument, autoSave, writeRecovery, clearRecovery, forgetDocument, isContentSaved,
+    checkRecovery, restoreRecovery, discardRecovery, postponeRecovery, reloadDocument,
+  };
 }

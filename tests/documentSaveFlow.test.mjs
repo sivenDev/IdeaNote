@@ -25,13 +25,22 @@ const tick = async () => {
 
 const WORKSPACE = { root: '/ws', name: 'ws', readOnly: false, entries: [], metadata: { exists: false, diagnostics: [] }, expandedPaths: [] };
 
-function createHarness({ path = '', mode = 'standalone', status = 'editable', isDirty = true, onDisk = true } = {}) {
+// `previousRun` carries the disk and the recovery drafts another harness
+// left behind, as if the application had been killed and started again.
+function createHarness({ path = '', mode = 'standalone', status = 'editable', isDirty = true, onDisk = true, previousRun } = {}) {
   const id = 'doc';
-  let clock = 0;
+  let clock = previousRun?.clock ?? 0;
   const fullPath = (documentPath, documentMode = mode) => documentMode === 'workspace' ? `${WORKSPACE.root}/${documentPath}` : documentPath;
-  const disk = new Map();
-  const drafts = new Map();
+  const disk = new Map(previousRun?.disk);
+  const drafts = new Map(previousRun?.drafts);
   const log = [];
+  const deleteGates = [];
+  const navigationGates = [];
+  const draftLoadGates = [];
+  const reloadConfirmations = [];
+  let reloadAnswer = true;
+  let prompt;
+  let flow;
   const notices = [];
   const saveGates = [];
   const inspectionGates = [];
@@ -41,14 +50,30 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   let saveDialogs = 0;
   let savesRunning = 0;
 
-  const initialModel = { type: 'ideasketch', label: 'M0' };
-  let modified;
-  if (path && onDisk) {
+  const reopened = previousRun && path ? disk.get(fullPath(path)) : undefined;
+  const initialModel = reopened?.model ?? { type: 'ideasketch', label: 'M0' };
+  let modified = reopened?.modified;
+  if (path && onDisk && !reopened) {
     modified = `t${++clock}`;
     disk.set(fullPath(path), { model: initialModel, modified });
   }
   let state = mode === 'workspace' ? { ...createInitialAppState(), mode: 'workspace', workspace: WORKSPACE } : createInitialAppState();
-  const dispatch = (action) => { state = appStoreReducer(state, action); };
+  // The editor adopts a model the store replaced (reload, restore) only on
+  // the next render; until then its snapshot is the previous content.
+  let modelToAdopt;
+  const RECOVERABLE = ['editable', 'read-only', 'external-change', 'conflict', 'missing', 'root-missing'];
+  const dispatch = (action) => {
+    state = appStoreReducer(state, action);
+    if (action.type === 'SET_DOCUMENT_MODEL') modelToAdopt = action.model;
+    // EditorLayout's recovery effect: runs whenever the active document changes.
+    const active = state.documents.find((candidate) => candidate.id === id);
+    if (flow && active?.model && RECOVERABLE.includes(active.status)) void flow.checkRecovery(active);
+  };
+  const render = () => {
+    if (!modelToAdopt) return;
+    editor.model = modelToAdopt;
+    modelToAdopt = undefined;
+  };
   dispatch({
     type: 'OPEN_DOCUMENT',
     document: {
@@ -102,7 +127,7 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
     }
   };
 
-  const flow = createDocumentSaveFlow({
+  flow = createDocumentSaveFlow({
     saveQueue,
     recoveryDrafts: createRecoveryDraftTracker(),
     getDocument: (sessionId) => state.documents.find((candidate) => candidate.id === sessionId),
@@ -132,18 +157,46 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
       if (gate) await gate.promise;
       return chosenPath;
     },
+    loadRecoveryDraft: async (scope) => {
+      const gate = draftLoadGates.shift();
+      if (gate) await gate.promise;
+      else await new Promise((resolve) => setImmediate(resolve));
+      return drafts.get(JSON.stringify(scope)) ?? null;
+    },
     writeRecoveryDraft: async (scope, draft) => {
       log.push(`draft:write:${draft.model.label}`);
       drafts.set(JSON.stringify(scope), draft);
     },
     deleteRecoveryDraft: async (scope) => {
+      const gate = deleteGates.shift();
+      if (gate) await gate.promise;
       log.push('draft:delete');
       drafts.delete(JSON.stringify(scope));
     },
     notify: async (text, options) => { notices.push({ text, ...options }); },
     addRecentFile: async () => {},
-    refreshNavigation: async () => {},
+    refreshNavigation: async () => {
+      const gate = navigationGates.shift();
+      if (gate) await gate.promise;
+    },
+    showRecoveryPrompt: (next) => { prompt = next; },
+    readDocument: async (target) => {
+      const entry = disk.get(fullPath(target.filePath, target.mode));
+      if (!entry) throw new Error('missing');
+      log.push(`reload:${target.filePath}:${entry.model.label}`);
+      return { status: 'editable', model: entry.model, readOnly: false, sourceModified: entry.modified };
+    },
+    confirmReload: async () => {
+      reloadConfirmations.push(editor.model.label);
+      return reloadAnswer;
+    },
+    afterRender: async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      render();
+    },
   });
+  // The document was just opened: the recovery effect runs for it.
+  if (document().model && RECOVERABLE.includes(document().status)) void flow.checkRecovery(document());
 
   // The editor's persistence wiring (IdeaSketchEditor): the 1.2 s draft timer
   // and the 2 s autosave timer, fired explicitly by the tests.
@@ -203,6 +256,14 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   return {
     id, flow, saveQueue, dispatch, disk, drafts, log, notices, document, edit, restructure, editor, fireDraftTimer, fireAutoSaveTimer, fullPath,
     rename, reportExternalChange,
+    prompt: () => prompt,
+    holdNextDraftDelete: () => { const gate = deferred(); deleteGates.push(gate); return gate; },
+    holdNextNavigationRefresh: () => { const gate = deferred(); navigationGates.push(gate); return gate; },
+    holdNextDraftLoad: () => { const gate = deferred(); draftLoadGates.push(gate); return gate; },
+    answerReloadWith: (answer) => { reloadAnswer = answer; },
+    reloadConfirmations,
+    // What a restart finds: the files and the drafts, nothing in memory.
+    kill: () => ({ disk: new Map(disk), drafts: new Map(drafts), clock }),
     saveDialogs: () => saveDialogs,
     saveStarts: () => log.filter((entry) => entry.startsWith('save:start:')).map((entry) => entry.slice('save:start:'.length)),
     holdNextSave: () => { const gate = deferred(); saveGates.push(gate); return gate; },
@@ -703,4 +764,293 @@ test('a save whose document was closed while it waited writes nothing', async ()
 test('a failed autosave is not retried by the hook', () => {
   assert.equal(shouldRetryAutoSave('failed'), false);
   assert.equal(shouldRetryAutoSave('saved'), false);
+});
+
+// --- Round 3: the recovery prompt, Reload, and what "saved" means to a caller ---
+
+test('the first save with an edit in flight never offers the session\'s own draft for recovery', async () => {
+  const h = createHarness({ path: '' });
+  await tick();
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  h.edit('M2');
+  gate.resolve();
+  assert.equal(await saving, false);
+  await tick();
+  assert.deepEqual(h.draftLabels(), ['M2'], 'the newer content is protected by a draft at the saved path');
+  assert.equal(h.prompt(), undefined, 'a draft this run wrote is not a crash leftover');
+
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  const m3 = h.edit('M3');
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.prompt(), undefined);
+  assert.equal(await h.flow.restoreRecovery(h.id), false, 'there is nothing to restore');
+  assert.equal(h.editor.model, m3);
+  assert.equal(h.disk.get('/docs/saved.is').model, m3);
+  assert.equal(h.document().isDirty, false);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+test('Save As with an edit in flight does not offer its own draft either', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  await tick();
+  h.edit('M1');
+  h.choosePath('/docs/b.is');
+  const gate = h.holdNextSave();
+  const saving = h.flow.saveDocument(h.document(), true);
+  await tick();
+  h.edit('M2');
+  gate.resolve();
+  assert.equal(await saving, false);
+  await tick();
+  assert.equal(h.document().filePath, '/docs/b.is');
+  assert.deepEqual(h.draftLabels(), ['M2']);
+  assert.equal(h.prompt(), undefined);
+});
+
+test('a draft read while this run writes one at the same location is not offered', async () => {
+  const h = createHarness({ path: '/docs/a.is', isDirty: false });
+  await tick();
+  // Renamed to a location that was never checked; the read of that location is slow.
+  const load = h.holdNextDraftLoad();
+  await h.rename('/docs/b.is');
+  h.reportExternalChange('X');            // no autosave: the draft timer writes
+  h.edit('M1');
+  await h.fireDraftTimer();
+  load.resolve();
+  await tick();
+  assert.deepEqual(h.draftLabels(), ['M1']);
+  assert.equal(h.prompt(), undefined);
+});
+
+test('killed right after a first save that had an edit in flight: the next run offers the draft and restores it', async () => {
+  const first = createHarness({ path: '' });
+  await tick();
+  first.edit('M1');
+  const gate = first.holdNextSave();
+  const saving = first.flow.saveDocument(first.document());
+  await tick();
+  const m2 = first.edit('M2');
+  gate.resolve();
+  await saving;
+  await tick();
+  assert.equal(first.prompt(), undefined);
+
+  const second = createHarness({ path: '/docs/saved.is', isDirty: false, previousRun: first.kill() });
+  await tick();
+  assert.equal(second.editor.model.label, 'M1', 'the file holds what the first save wrote');
+  assert.equal(second.prompt()?.draft.model, m2, 'the draft of the killed run is offered');
+  assert.equal(second.prompt().sourceChanged, false);
+  assert.equal(await second.flow.restoreRecovery(second.id), true);
+  assert.equal(second.prompt(), undefined);
+  assert.equal(second.editor.model, m2);
+  assert.equal(second.document().isDirty, true);
+  assert.equal(second.document().status, 'editable');
+  assert.equal(await second.fireAutoSaveTimer(), 'saved');
+  assert.equal(second.disk.get('/docs/saved.is').model, m2);
+  assert.deepEqual(second.draftLabels(), []);
+});
+
+// A run that was killed with unsaved edits M1 on top of the saved M0.
+async function killedWithDraft() {
+  const first = createHarness({ path: '/docs/a.is', isDirty: false });
+  await tick();
+  first.reportExternalChange('M0b');      // conflict: autosave is off, the draft timer writes
+  const m1 = first.edit('M1');
+  await first.fireDraftTimer();
+  assert.deepEqual(first.draftLabels(), ['M1']);
+  const run = first.kill();
+  // The conflict is not part of these tests: the draft matches the file again.
+  for (const [key, draft] of run.drafts) run.drafts.set(key, { ...draft, sourceModified: run.disk.get('/docs/a.is').modified });
+  return { run, m1 };
+}
+
+test('an offered draft disappears once edits of this run are saved, and Restore cannot bring it back', async () => {
+  const { run } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  assert.equal(h.prompt()?.draft.model.label, 'M1');
+  const m2 = h.edit('M2');
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.prompt(), undefined, 'the file now holds content newer than the draft, and the draft is deleted');
+  assert.deepEqual(h.draftLabels(), []);
+  assert.equal(await h.flow.restoreRecovery(h.id), false);
+  assert.equal(h.editor.model, m2);
+  assert.equal(h.disk.get('/docs/a.is').model, m2);
+});
+
+test('an offered draft also disappears when a save of this run\'s edits leaves newer edits dirty', async () => {
+  const { run } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.edit('M2');
+  const gate = h.holdNextSave();
+  const auto = h.fireAutoSaveTimer();
+  await tick();
+  const m3 = h.edit('M3');
+  gate.resolve();
+  assert.equal(await auto, 'unsaved-edits');
+  assert.equal(h.prompt(), undefined);
+  assert.equal(await h.flow.restoreRecovery(h.id), false);
+  assert.equal(h.editor.model, m3);
+  assert.equal(h.document().isDirty, true);
+});
+
+test('saving the unedited document keeps the offered draft and its prompt', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  assert.equal(await h.flow.saveDocument(h.document()), true);
+  assert.equal(h.prompt()?.draft.model, m1, 'nothing newer than the draft was saved');
+  assert.deepEqual(h.draftLabels(), ['M1'], 'the draft survives for a later start as well');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  assert.equal(h.editor.model, m1);
+  assert.equal(h.document().isDirty, true);
+});
+
+test('Discard deletes the offered draft and Not now keeps it', async () => {
+  const { run } = await killedWithDraft();
+  const postponed = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  postponed.flow.postponeRecovery(postponed.id);
+  assert.equal(postponed.prompt(), undefined);
+  assert.deepEqual(postponed.draftLabels(), ['M1']);
+
+  const discarded = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  await discarded.flow.discardRecovery(discarded.id);
+  assert.equal(discarded.prompt(), undefined);
+  assert.deepEqual(discarded.draftLabels(), []);
+  assert.equal(await discarded.flow.restoreRecovery(discarded.id), false);
+});
+
+test('Restore chosen while a save is running waits for it and wins', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.edit('M2');
+  const gate = h.holdNextSave();
+  const auto = h.fireAutoSaveTimer();
+  await tick();
+  const restoring = h.flow.restoreRecovery(h.id);
+  const queued = h.flow.autoSave(h.id, h.editor.model);   // an autosave timer that fired meanwhile
+  await tick();
+  assert.equal(h.editor.model.label, 'M2', 'the running save is not disturbed');
+  gate.resolve();
+  await auto;
+  assert.equal(await restoring, true);
+  await queued;
+  await tick();
+  assert.equal(h.editor.model, m1);
+  // The autosave queued behind Restore ran after the editor adopted the draft.
+  assert.deepEqual(h.saveStarts(), ['M2', 'M1']);
+  assert.equal(h.disk.get('/docs/a.is').model, m1);
+  assert.equal(h.document().isDirty, false);
+});
+
+test('P1: a save that the user edits behind before it returns is not reported as saved', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const tail = h.holdNextNavigationRefresh();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();                       // written and settled; Recents and navigation still pending
+  assert.equal(h.document().isDirty, false);
+  h.edit('M2');
+  tail.resolve();
+  assert.equal(await saving, false, 'true must mean the file holds the current content');
+  assert.equal(h.flow.isContentSaved(h.id), false);
+  assert.equal(h.document().isDirty, true);
+});
+
+test('P1b: the same edit while the draft delete of a Workspace save is pending', async () => {
+  for (const mode of ['standalone', 'workspace']) {
+    const h = createHarness({ path: mode === 'workspace' ? 'a.is' : '/docs/a.is', mode });
+    h.edit('M1');
+    const pendingDelete = h.holdNextDraftDelete();
+    const saving = h.flow.saveDocument(h.document());
+    await tick();
+    h.edit('M2');
+    pendingDelete.resolve();
+    assert.equal(await saving, false, mode);
+    assert.equal(h.flow.isContentSaved(h.id), false, mode);
+  }
+});
+
+test('a document saved a moment ago and edited since is not reported as saved to a caller about to drop it', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  assert.equal(await h.flow.saveDocument(h.document()), true);
+  assert.equal(h.flow.isContentSaved(h.id), true);
+  h.edit('M2');
+  assert.equal(h.flow.isContentSaved(h.id), false);
+});
+
+test('P2: Reload during an in-flight Save As waits for it and does not write the old file over the new one', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  const m1 = h.edit('M1');
+  h.reportExternalChange('X');
+  assert.equal(h.document().status, 'conflict');
+  h.choosePath('/docs/b.is');
+  const gate = h.holdNextSave();
+  const savingAs = h.flow.saveDocument(h.document(), true);
+  await tick();
+  const reloading = h.flow.reloadDocument(h.id);
+  await tick();
+  assert.deepEqual(h.reloadConfirmations, ['M1'], 'discarding unsaved edits is confirmed first');
+  assert.equal(h.editor.model, m1, 'nothing is replaced while the Save As is writing');
+  gate.resolve();
+  assert.equal(await savingAs, true);
+  await reloading;
+  await tick();
+  assert.equal(h.document().filePath, '/docs/b.is');
+  assert.deepEqual(h.log.filter((entry) => entry.startsWith('reload:')), ['reload:/docs/b.is:M1'], 'the reload reads the file the document belongs to now');
+  assert.equal(h.document().isDirty, false);
+  await h.fireAutoSaveTimer();
+  assert.equal(h.disk.get('/docs/b.is').model, m1, 'the file written by Save As still holds what Save As wrote');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X', 'the conflicting file is untouched');
+});
+
+test('an autosave queued behind a Reload does not write the discarded content back', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  await h.fireAutoSaveTimer();
+  h.reportExternalChange('X');
+  h.edit('M2');
+  const reloading = h.flow.reloadDocument(h.id);
+  // The editor still holds M2 until the application renders the reloaded model.
+  const queued = h.flow.autoSave(h.id, h.editor.model).catch((error) => error);
+  await reloading;
+  await queued;
+  await tick();
+  assert.equal(h.editor.model.label, 'X');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+  assert.ok(!h.saveStarts().includes('M2'));
+  assert.equal(h.document().isDirty, false);
+  assert.equal(h.document().status, 'editable');
+});
+
+test('edits made while a Reload waits for a save are confirmed before they are discarded', async () => {
+  const h = createHarness({ path: '/docs/a.is' });
+  h.edit('M1');
+  const gate = h.holdNextSave();
+  const auto = h.fireAutoSaveTimer();
+  await tick();
+  // Clean when Reload is chosen is not possible here; make it so: the user
+  // chose Reload on a document whose only save is still running.
+  h.dispatch({ type: 'MARK_DOCUMENT_SAVED', sessionId: h.id });
+  h.answerReloadWith(false);
+  const reloading = h.flow.reloadDocument(h.id);
+  await tick();
+  assert.deepEqual(h.reloadConfirmations, [], 'nothing to confirm yet');
+  const m2 = h.edit('M2');
+  gate.resolve();
+  await auto;
+  await reloading;
+  await tick();
+  assert.deepEqual(h.reloadConfirmations, ['M2']);
+  assert.equal(h.editor.model, m2, 'declined: the edit stays');
+  assert.equal(h.document().isDirty, true);
+  assert.ok(!h.log.some((entry) => entry.startsWith('reload:')));
 });
