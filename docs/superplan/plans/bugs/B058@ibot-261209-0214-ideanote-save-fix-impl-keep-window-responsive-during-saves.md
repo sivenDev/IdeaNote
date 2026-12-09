@@ -1,0 +1,125 @@
+---
+id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
+title: "Keep the window responsive while large documents save"
+type: "bugfix"
+status: "in_progress"
+summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
+source: "docs/superplan/human/bugs.md"
+created: "2026-12-09"
+order: 58
+depends_on: []
+parent: ""
+---
+
+# Keep the Window Responsive While Large Documents Save Plan
+
+**Goal:** Editing a large `.is` document no longer freezes the window on every editing pause, and a slow save can no longer stop autosave with a false conflict.
+**Scope:** (A) `save_file`, `save_workspace_document`, `write_recovery_draft`, `delete_recovery_draft`, `load_recovery_draft`, `open_file`, and `open_workspace_document` run on blocking worker threads; writes and deletes that target the same file are mutually exclusive and ordered, different files stay parallel. (B) The IdeaSketch editor writes at most one recovery draft per editing pause and skips it only when autosave is enabled and idle; drafts are still written whenever autosave cannot persist the edit. (C) Saves of one document are serialized in the frontend and the pre-save inspection recognizes the modification time of the application's own last write, while a real external change still blocks the save. The human approved this A/B/C scope before planning; no separate approval pause applies.
+**Non-Goals:** No change to the `.is` format, the save payload, or user-visible text. No image extraction into `media/`, no incremental or per-page saves, no orphaned-image cleanup, no adaptive autosave debounce, no save-progress indicator, no compact JSON. The Markdown editor's own draft timer is not redesigned. No version bump, push, or pull request.
+**Architecture:**
+- Native: a managed `PersistenceQueue` keeps one FIFO async lane per target key. `run(key, job)` takes the lane and executes `job` through `spawn_blocking`; the lane is held until the job returns, so two jobs for one key never overlap and run in the order they reached the queue. Keys are the canonical document path for saves and the recovery scope for draft write/delete, so a draft delete issued after a draft write always runs after it. Commands become `async fn` and only wrap the existing synchronous bodies; atomic staging, `fsync`, and watcher expected-write bookkeeping are unchanged.
+- Frontend ordering: Tauri spawns async commands, so cross-invoke order is guaranteed by never having two in-flight invokes for one target. `tauriCommands.ts` chains save invokes per path and recovery write/delete invokes per scope.
+- Frontend save policy: a per-document save coordinator runs `inspect → save → record own modification time` exclusively. A queued autosave is superseded when a newer save request for the same document arrives, so slow saves do not build a backlog. The pre-save inspection treats a disk modification time equal to the coordinator's last recorded own write as unchanged; every other difference is still classified by `classifyInspectedDocument`.
+- Recovery policy: a tracker deduplicates drafts by document-model identity (the editor model is immutable, so identity equals content) and skips the draft only when autosave is enabled and no autosave is in flight. A failed autosave writes the draft immediately.
+**Baseline:** Master `140d8ef` (0.9.11). The investigation in `runs/261209-0126-ideanote-perf` measured, for a 18-page document with 155 MB of embedded images, 2.9 s of native main-thread blocking per pause, 2–3 `write_recovery_draft` calls plus one save per pause, and all three commands on the main thread.
+**Reproduction:** Open an 18-page `.is` with large embedded images in Single File mode, make a few edits, and pause. The window stops responding for seconds after each pause. Start editing again while a save longer than about two seconds is in flight: a `File conflict` notice appears although nothing else touched the file, and autosave stops.
+**Root Cause:** The persistence commands are synchronous Tauri commands and execute on the native main thread. The recovery effect depends on `document.revision` and the `onWriteRecovery` identity, both of which change because of its own flush and of unrelated store updates, so it reschedules itself and rewrites the same content. `handleAutoSave` inspects the target with a document snapshot captured before an overlapping save finished, so the application's own new modification time is classified as an external change.
+**Exit Criteria:** The three write commands execute off the main thread with same-target ordering covered by tests; one pause produces at most one recovery draft and none when autosave is enabled and idle, with drafts still written for conflict, read-only, unsaved, autosave-disabled, busy, and failed-save cases; overlapping slow saves raise no conflict and autosave continues; a real external change is still reported and never overwritten; `npm run build`, `cargo test`, and the frontend suite pass; the probe shows the before/after numbers.
+
+## Task 1: Run persistence commands off the main thread with per-target ordering
+
+**Outcome:** Document saves, opens, and recovery draft operations no longer occupy the native main thread, and operations on one target cannot overlap or reorder.
+**Files:**
+- Create: `src-tauri/src/persistence_queue.rs`
+- Modify: `src-tauri/src/lib.rs`
+- Modify: `src-tauri/src/commands.rs`
+- Modify: `src-tauri/src/recovery.rs`
+- Modify: `src/lib/tauriCommands.ts`
+- Create: `src/lib/serialTaskQueue.ts`
+- Test: `tests/persistenceThreading.test.mjs`
+- Test: `tests/serialTaskQueue.test.mjs`
+
+**Change Map:**
+- `persistence_queue.rs`: keyed FIFO lanes over `spawn_blocking`, with lane cleanup and unit tests for worker-thread execution, same-key order and exclusion, and cross-key parallelism.
+- `commands.rs` / `recovery.rs`: async command wrappers; synchronous bodies extracted unchanged; recovery write-then-delete ordering test.
+- `tauriCommands.ts` / `serialTaskQueue.ts`: per-path and per-scope invoke chaining.
+
+**Verification:**
+- `cd src-tauri && cargo test`
+- `node --test tests/persistenceThreading.test.mjs tests/serialTaskQueue.test.mjs tests/tauriCommandContract.test.mjs`
+
+- [ ] Persistence commands run on blocking workers through keyed lanes.
+- [ ] Frontend never issues overlapping invokes for one save path or recovery scope.
+
+## Task 2: Serialize saves per document and stop the false conflict
+
+**Outcome:** Editing during a slow save neither reports a conflict nor stops autosave, and a genuine external modification is still blocked.
+**Files:**
+- Create: `src/lib/documentSaveCoordinator.ts`
+- Modify: `src/lib/externalFileChanges.ts`
+- Modify: `src/components/EditorLayout.tsx`
+- Modify: `src/hooks/useAutoSave.ts`
+- Modify: `src/lib/editorRegistry.tsx`
+- Modify: `src/components/MarkdownEditor.tsx`
+- Test: `tests/documentSaveCoordinator.test.mjs`
+- Test: `tests/externalFileChanges.test.mjs`
+- Test: `tests/standaloneAutoSave.test.mjs`
+
+**Change Map:**
+- `documentSaveCoordinator.ts`: exclusive per-document runner with supersedable queued autosaves and the last own modification time.
+- `externalFileChanges.ts`: `classifySaveTargetInspection`, which accepts only the application's own recorded modification time on top of the existing classification.
+- `EditorLayout.tsx`: `saveDocument` and `handleAutoSave` run inside the coordinator and inspect against the freshest document; a superseded autosave reports `false`.
+- `useAutoSave.ts` and editor prop types: `onSave` may resolve `false` to mean "not persisted", which must not mark the document saved.
+
+**Verification:**
+- `node --test tests/documentSaveCoordinator.test.mjs tests/externalFileChanges.test.mjs tests/standaloneAutoSave.test.mjs`
+- Probe: overlap scenario (edit while a multi-second save is in flight) shows no alert and continued `save_file` calls; an external rewrite of the file still raises the conflict notice and leaves the external content on disk.
+
+- [ ] Overlapping saves are serialized, coalesced, and conflict-free.
+- [ ] External modifications are still detected before any write.
+
+## Task 3: Write at most one recovery draft per pause
+
+**Outcome:** A pause produces no duplicate drafts, and none at all when autosave is about to persist the same content; crash recovery is unchanged whenever autosave cannot run.
+**Files:**
+- Create: `src/lib/recoveryDraftPolicy.ts`
+- Modify: `src/components/IdeaSketchEditor.tsx`
+- Modify: `src/components/EditorLayout.tsx`
+- Test: `tests/recoveryDraftPolicy.test.mjs`
+- Test: `tests/ideaSketchEditor.test.mjs`
+
+**Change Map:**
+- `recoveryDraftPolicy.ts`: identity-deduplicating tracker and the autosave-imminent rule.
+- `IdeaSketchEditor.tsx`: the recovery timer consults the tracker, tracks in-flight autosaves, and writes a draft when autosave fails.
+- `EditorLayout.tsx`: `handleWriteRecovery` keeps a stable identity by reading the latest documents through a ref.
+
+**Verification:**
+- `node --test tests/recoveryDraftPolicy.test.mjs tests/ideaSketchEditor.test.mjs`
+- Probe: `write_recovery_draft` count per pause for `p18-img5` and `p18-noimg`; kill the process with unsaved edits in a document whose autosave is unavailable and confirm the draft is offered on reopen.
+
+- [ ] Drafts are deduplicated and skipped only when autosave is enabled and idle.
+- [ ] Drafts are still written for every autosave-unavailable case.
+
+## Task 4: Final verification
+
+**Outcome:** The stabilized change is proven by the full suites and by before/after probe measurements.
+**Files:**
+- Modify: `docs/superplan/plans/bugs/B058@ibot-261209-0214-ideanote-save-fix-impl-keep-window-responsive-during-saves.md`
+- Modify: `docs/superplan/human/bugs.md`
+- Modify: `docs/superplan/plans/README.md`
+
+**Verification:**
+- `npm run build`
+- `cd src-tauri && cargo test`
+- `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
+- Instrumented release build (temporary probe, separate identifier, never committed): native and JS main-thread stalls and per-pause command counts for `p18-img5` and `p18-noimg`, before and after.
+
+- [ ] Suites pass and probe evidence is recorded below.
+
+## References
+- `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
+- `src-tauri/src/commands.rs`
+- `src-tauri/src/recovery.rs`
+- `src/components/EditorLayout.tsx`
+- `src/components/IdeaSketchEditor.tsx`
+- `src/lib/externalFileChanges.ts`
