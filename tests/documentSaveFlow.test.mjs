@@ -27,7 +27,10 @@ const WORKSPACE = { root: '/ws', name: 'ws', readOnly: false, entries: [], metad
 
 // `previousRun` carries the disk and the recovery drafts another harness
 // left behind, as if the application had been killed and started again.
-function createHarness({ path = '', mode = 'standalone', status = 'editable', isDirty = true, onDisk = true, previousRun } = {}) {
+// `lag` delivers store updates to `getDocument` one macrotask late, like the
+// render-time ref EditorLayout reads; `holdInitialDraftLoad` keeps the read of
+// the opened document's draft location pending until the test releases it.
+function createHarness({ path = '', mode = 'standalone', status = 'editable', isDirty = true, onDisk = true, previousRun, lag = false, holdInitialDraftLoad = false } = {}) {
   const id = 'doc';
   let clock = previousRun?.clock ?? 0;
   const fullPath = (documentPath, documentMode = mode) => documentMode === 'workspace' ? `${WORKSPACE.root}/${documentPath}` : documentPath;
@@ -36,7 +39,8 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   const log = [];
   const deleteGates = [];
   const navigationGates = [];
-  const draftLoadGates = [];
+  const draftLoadGates = holdInitialDraftLoad ? [deferred()] : [];
+  const initialDraftLoad = draftLoadGates[0];
   const reloadConfirmations = [];
   let reloadAnswer = true;
   let prompt;
@@ -61,10 +65,12 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   // The editor adopts a model the store replaced (reload, restore) only on
   // the next render; until then its snapshot is the previous content.
   let modelToAdopt;
+  let rendered = state;
   const RECOVERABLE = ['editable', 'read-only', 'external-change', 'conflict', 'missing', 'root-missing'];
   const dispatch = (action) => {
     state = appStoreReducer(state, action);
     if (action.type === 'SET_DOCUMENT_MODEL') modelToAdopt = action.model;
+    if (lag) setImmediate(() => { rendered = state; }); else rendered = state;
     // EditorLayout's recovery effect: runs whenever the active document changes.
     const active = state.documents.find((candidate) => candidate.id === id);
     if (flow && active?.model && RECOVERABLE.includes(active.status)) void flow.checkRecovery(active);
@@ -130,7 +136,7 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   flow = createDocumentSaveFlow({
     saveQueue,
     recoveryDrafts: createRecoveryDraftTracker(),
-    getDocument: (sessionId) => state.documents.find((candidate) => candidate.id === sessionId),
+    getDocument: (sessionId) => rendered.documents.find((candidate) => candidate.id === sessionId),
     getWorkspace: () => state.workspace,
     getSnapshot: () => editor.model,
     dispatch,
@@ -174,7 +180,8 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
       drafts.delete(JSON.stringify(scope));
     },
     notify: async (text, options) => { notices.push({ text, ...options }); },
-    addRecentFile: async () => {},
+    // A real IPC round trip: a lagging store has rendered by the time it resolves.
+    addRecentFile: async () => { if (lag) await new Promise((resolve) => setImmediate(resolve)); },
     refreshNavigation: async () => {
       const gate = navigationGates.shift();
       if (gate) await gate.promise;
@@ -256,7 +263,7 @@ function createHarness({ path = '', mode = 'standalone', status = 'editable', is
   return {
     id, flow, saveQueue, dispatch, disk, drafts, log, notices, document, edit, restructure, editor, fireDraftTimer, fireAutoSaveTimer, fullPath,
     rename, reportExternalChange,
-    prompt: () => prompt,
+    prompt: () => prompt, initialDraftLoad,
     holdNextDraftDelete: () => { const gate = deferred(); deleteGates.push(gate); return gate; },
     holdNextNavigationRefresh: () => { const gate = deferred(); navigationGates.push(gate); return gate; },
     holdNextDraftLoad: () => { const gate = deferred(); draftLoadGates.push(gate); return gate; },
@@ -810,7 +817,7 @@ test('Save As with an edit in flight does not offer its own draft either', async
   assert.equal(h.prompt(), undefined);
 });
 
-test('a draft read while this run writes one at the same location is not offered', async () => {
+test('a draft this run writes while its location is still being read waits for the read and is not offered', async () => {
   const h = createHarness({ path: '/docs/a.is', isDirty: false });
   await tick();
   // Renamed to a location that was never checked; the read of that location is slow.
@@ -818,8 +825,11 @@ test('a draft read while this run writes one at the same location is not offered
   await h.rename('/docs/b.is');
   h.reportExternalChange('X');            // no autosave: the draft timer writes
   h.edit('M1');
-  await h.fireDraftTimer();
+  const drafting = h.fireDraftTimer();
+  await tick();
+  assert.deepEqual(h.draftLabels(), [], 'whatever is at the location is not replaced before it was read');
   load.resolve();
+  await drafting;
   await tick();
   assert.deepEqual(h.draftLabels(), ['M1']);
   assert.equal(h.prompt(), undefined);
@@ -1016,6 +1026,7 @@ test('P1: a save that the user edits behind before it returns is not reported as
 test('P1b: the same edit while the draft delete of a Workspace save is pending', async () => {
   for (const mode of ['standalone', 'workspace']) {
     const h = createHarness({ path: mode === 'workspace' ? 'a.is' : '/docs/a.is', mode });
+    await tick();                           // the draft location was read: the save deletes and waits
     h.edit('M1');
     const pendingDelete = h.holdNextDraftDelete();
     const saving = h.flow.saveDocument(h.document());
@@ -1102,4 +1113,323 @@ test('edits made while a Reload waits for a save are confirmed before they are d
   assert.equal(h.editor.model, m2, 'declined: the edit stays');
   assert.equal(h.document().isDirty, true);
   assert.ok(!h.log.some((entry) => entry.startsWith('reload:')));
+});
+
+// --- Restore judges the document as it is when Restore runs ---
+
+test('N3: another program replaces the file while the draft is offered; Restore does not overwrite it', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  assert.equal(h.prompt().sourceChanged, false);
+  h.reportExternalChange('X');
+  assert.equal(h.document().status, 'external-change');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.editor.model, m1, 'the draft is in memory');
+  assert.equal(h.document().status, 'conflict', 'restored for review and Save As');
+  assert.equal(h.document().isDirty, true);
+  assert.equal(await h.fireAutoSaveTimer(), 'idle', 'autosave does not run on a conflict');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X', 'the foreign version is still on disk');
+  // Save As is the way out and leaves the foreign file alone.
+  h.choosePath('/docs/b.is');
+  assert.equal(await h.flow.saveDocument(h.document(), true), true);
+  assert.equal(h.disk.get('/docs/b.is').model, m1);
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+});
+
+test('a foreign write nobody reported yet is found when Restore runs', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.replaceOnDisk('/docs/a.is', 'X');     // the watcher or the poll has not noticed
+  assert.equal(h.document().status, 'editable');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.editor.model, m1);
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(h.document().isDirty, true);
+  assert.equal(await h.fireAutoSaveTimer(), 'idle');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+});
+
+test('a conflict found by a manual save is not cleared by Restore', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.edit('M2');
+  h.replaceOnDisk('/docs/a.is', 'X');
+  assert.equal(await h.flow.saveDocument(h.document()), false);
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.editor.model, m1);
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(await h.fireAutoSaveTimer(), 'idle');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+});
+
+test('N3b: after a Reload of the foreign version the draft is offered as source-changed and Restore asks for Save As', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.reportExternalChange('X');
+  await h.flow.reloadDocument(h.id);
+  await tick();
+  assert.equal(h.editor.model.label, 'X');
+  assert.equal(h.document().status, 'editable');
+  assert.equal(h.prompt()?.draft.model, m1, 'the draft is still offered');
+  assert.equal(h.prompt().sourceChanged, true, 'against a file that is no longer the one it was made for');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(await h.fireAutoSaveTimer(), 'idle');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+});
+
+test('saving the reloaded foreign version unchanged does not make the draft restorable onto it', async () => {
+  const { run } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.reportExternalChange('X');
+  await h.flow.reloadDocument(h.id);
+  await tick();
+  assert.equal(await h.flow.saveDocument(h.document()), true);
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(await h.fireAutoSaveTimer(), 'idle');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'X');
+});
+
+test('a rename that resets the reported external change does not let Restore overwrite the foreign version', async () => {
+  const { run } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.reportExternalChange('X');
+  await h.rename('/docs/b.is');
+  assert.equal(h.document().status, 'editable', 'the known reset of a standalone rename');
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(await h.fireAutoSaveTimer(), 'idle');
+  assert.equal(h.disk.get('/docs/b.is').model.label, 'X');
+});
+
+test('Reload without a foreign change, and a save of the unedited document followed by Reload, keep the draft restorable', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.edit('M2');
+  await h.flow.reloadDocument(h.id);
+  await tick();
+  assert.equal(h.editor.model.label, 'M0b');
+  assert.equal(await h.flow.saveDocument(h.document()), true);
+  await h.flow.reloadDocument(h.id);
+  await tick();
+  assert.equal(h.prompt()?.sourceChanged, false);
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.document().status, 'editable');
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(h.disk.get('/docs/a.is').model, m1);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+// --- Not now ---
+
+test('N2: after Not now the draft file survives the saves of this run and is offered by the next one', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.flow.postponeRecovery(h.id);
+  assert.equal(h.prompt(), undefined);
+  h.edit('M2');
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  assert.equal(await h.flow.saveDocument(h.document()), true);
+  assert.deepEqual(h.draftLabels(), ['M1'], 'kept for the next start');
+  // Closing without saving later edits discards this run's content, not the postponed draft.
+  h.edit('M3');
+  await h.flow.clearRecovery(h.document());
+  assert.deepEqual(h.draftLabels(), ['M1']);
+
+  const next = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: h.kill() });
+  await tick();
+  assert.equal(next.editor.model.label, 'M2');
+  assert.equal(next.prompt()?.draft.model, m1);
+  assert.equal(next.prompt().sourceChanged, true, 'the file is newer than the draft');
+});
+
+test('after Not now a draft of this run takes the place of the postponed one and is deleted like any other', async () => {
+  const { run } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run });
+  await tick();
+  h.flow.postponeRecovery(h.id);
+  h.edit('M2');
+  const gate = h.holdNextSave();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  await h.fireDraftTimer();               // a save in flight: this run's edit gets its draft
+  assert.deepEqual(h.draftLabels(), ['M2']);
+  gate.resolve();
+  assert.equal(await saving, true);
+  assert.deepEqual(h.draftLabels(), []);
+});
+
+// --- A draft of an earlier run that is read slowly ---
+
+test('N1: a save of this run that settles while the earlier run\'s draft is still being read does not delete it', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run, holdInitialDraftLoad: true });
+  await tick();
+  assert.equal(h.prompt(), undefined);
+  h.edit('M2');
+  assert.equal(await h.fireAutoSaveTimer(), 'saved', 'the save does not wait for the read');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'M2');
+  assert.equal(h.document().isDirty, false);
+  assert.deepEqual(h.draftLabels(), ['M1']);
+  h.initialDraftLoad.resolve();
+  await tick();
+  assert.equal(h.prompt()?.draft.model, m1, 'the draft is offered once it is read');
+  assert.equal(h.prompt().sourceChanged, true, 'against a file this run has saved since');
+  assert.deepEqual(h.draftLabels(), ['M1']);
+  assert.equal(await h.flow.restoreRecovery(h.id), true);
+  await tick();
+  assert.equal(h.document().status, 'conflict');
+  assert.equal(h.disk.get('/docs/a.is').model.label, 'M2');
+});
+
+test('N1b: a draft this run writes while the earlier run\'s draft is still being read waits for the read', async () => {
+  const { run, m1 } = await killedWithDraft();
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run, holdInitialDraftLoad: true });
+  await tick();
+  h.edit('M2');
+  const gate = h.holdNextSave();
+  const saving = h.flow.saveDocument(h.document());
+  await tick();
+  const m3 = h.edit('M3');
+  const drafting = h.fireDraftTimer();    // a save is in flight: the draft timer writes
+  await tick();
+  assert.deepEqual(h.draftLabels(), ['M1'], 'the unread draft is not replaced');
+  h.initialDraftLoad.resolve();
+  await drafting;
+  gate.resolve();
+  assert.equal(await saving, false);
+  await tick();
+  assert.equal(h.prompt()?.draft.model, m1, 'the earlier run\'s draft is offered');
+  assert.equal(h.onlyDraft().model, m3, 'and this run\'s newer edit has its draft');
+  assert.equal(h.document().isDirty, true);
+});
+
+// --- Randomized interleavings with a draft of an earlier run ---
+//  I1  the editor's content is on disk, or the document is dirty, or a draft holds it;
+//  I2  a foreign write is never replaced unless the user reloaded it;
+//  I3  until the user answers the prompt, the earlier run's draft is offered or on disk;
+//  I4  Restore after this run saved content of its own (no save in flight at
+//      the click) never ends with the draft on disk in place of that content.
+// Every second round reads the store one beat late.
+test('N6: randomized interleavings of saves, foreign writes, Reload and the recovery prompt', async () => {
+  let seed = 20261210;
+  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+  const failures = [];
+  for (let round = 0; round < 1500; round += 1) {
+    const { run, m1 } = await killedWithDraft();
+    const lag = round % 2 === 1;
+    const h = createHarness({ path: '/docs/a.is', isDirty: false, previousRun: run, lag });
+    await tick();
+    const trace = [];
+    const gates = [];
+    const pending = [];
+    let label = 0;
+    let foreign;            // path of the foreign write
+    let answered = false;
+    let renamedAfterForeign = false;
+    let renamedAfterRestore = false;
+    let ownSavedAtRestore;  // label on disk at the Restore click, when it was this run's
+    let renamed = 0;
+    let accepted = false;   // the user reloaded after the foreign write
+    const diskLabel = () => h.disk.get(h.document().filePath)?.model.label;
+    const steps = 4 + Math.floor(random() * 14);
+    for (let step = 0; step < steps; step += 1) {
+      const pick = random();
+      if (pick < 0.22) { trace.push('edit'); h.edit(`E${++label}`); }
+      else if (pick < 0.34) { trace.push('autosave'); pending.push(h.fireAutoSaveTimer()); }
+      else if (pick < 0.42) { trace.push('draft'); pending.push(h.fireDraftTimer()); }
+      else if (pick < 0.50) { trace.push('save'); pending.push(h.flow.saveDocument(h.document())); }
+      else if (pick < 0.58) { trace.push('hold'); gates.push(h.holdNextSave()); }
+      else if (pick < 0.68) { trace.push('release'); gates.shift()?.resolve(); }
+      else if (pick < 0.74) {
+        trace.push('restore');
+        if (h.prompt()) {
+          answered = true;
+          const onDisk = diskLabel();
+          if (!h.saveQueue.isBusy(h.id) && onDisk?.startsWith('E') && !foreign) ownSavedAtRestore = onDisk;
+          pending.push(h.flow.restoreRecovery(h.id));
+        }
+      }
+      else if (pick < 0.77) { trace.push('discard'); if (h.prompt()) { answered = true; pending.push(h.flow.discardRecovery(h.id)); } }
+      else if (pick < 0.79) { trace.push('notnow'); if (h.prompt()) { answered = true; h.flow.postponeRecovery(h.id); } }
+      // A Reload accepts whatever is on disk, a foreign version included.
+      else if (pick < 0.84) { trace.push('reload'); if (foreign) accepted = true; pending.push(h.flow.reloadDocument(h.id)); }
+      else if (pick < 0.87) { trace.push('saveas'); h.choosePath(`/docs/as${round}-${step}.is`); pending.push(h.flow.saveDocument(h.document(), true)); }
+      // The harness rename does not wait for a lagging store the way EditorLayout does.
+      else if (pick < 0.90 && renamed < 1 && !lag) {
+        trace.push('rename'); renamed += 1;
+        if (foreign) renamedAfterForeign = true;
+        if (foreign === h.document().filePath) foreign = `/docs/r${round}.is`;
+        if (ownSavedAtRestore) renamedAfterRestore = true;
+        pending.push(h.rename(`/docs/r${round}.is`));
+      }
+      else if (pick < 0.94 && !h.saveQueue.isBusy(h.id) && !foreign) {
+        trace.push('foreign'); foreign = h.document().filePath;
+        h.replaceOnDisk(foreign, 'FOREIGN');
+      }
+      else { trace.push('tick'); }
+      await tick();
+    }
+    for (const gate of gates) gate.resolve();
+    await Promise.all(pending.map((p) => Promise.resolve(p).catch(() => undefined)));
+    await tick();
+    const fail = (kind, extra = {}) => failures.push({ round, kind, lag, trace: trace.join(','), ...extra, log: h.log.join(' | ') });
+    if (!h.document()) { fail('document-removed'); continue; }
+    const target = h.document().filePath;
+    const onDisk = h.disk.get(target)?.model === h.editor.model;
+    const dirty = h.document().isDirty === true;
+    const drafted = [...h.drafts.values()].some((draft) => draft.model === h.editor.model);
+    const foreignIntact = foreign && h.disk.get(foreign)?.model.label === 'FOREIGN';
+    if (!(onDisk || dirty || drafted)) {
+      // After a foreign write that is still intact, clean content that was saved before it is not at risk.
+      const savedBefore = h.saveStarts().includes(h.editor.model.label) || ['M0b', 'FOREIGN'].includes(h.editor.model.label);
+      if (!(foreignIntact && savedBefore)) fail('I1', { memory: h.editor.model.label, disk: h.disk.get(target)?.model.label, status: h.document().status });
+    }
+    // Not covered here: a standalone rename resets a reported conflict to
+    // editable (appStoreReducer UPDATE_DOCUMENT_PATH), after which an
+    // ordinary save writes over the foreign version.
+    if (foreign && !foreignIntact && !accepted && !renamedAfterForeign) fail('I2', { foreign, now: h.disk.get(foreign)?.model.label });
+    if (!answered && !(h.prompt()?.draft.model === m1 || h.draftLabels().includes('M1'))) fail('I3', { prompt: h.prompt()?.draft.model.label ?? null, drafts: h.draftLabels() });
+    if (ownSavedAtRestore) {
+      for (let i = 0; i < 3 && h.document().isDirty; i += 1) await h.fireAutoSaveTimer();
+      const now = h.disk.get(h.document().filePath)?.model.label;
+      if (now === 'M1' && !renamedAfterRestore && h.document().filePath === target && !trace.slice(trace.lastIndexOf('restore')).includes('saveas')) fail('I4', { before: ownSavedAtRestore, now, status: h.document().status });
+    }
+  }
+  const byKind = {};
+  for (const failure of failures) byKind[failure.kind] = (byKind[failure.kind] ?? 0) + 1;
+  assert.deepEqual({ byKind, first: failures.slice(0, 3) }, { byKind: {}, first: [] });
+});
+
+test('a draft and the save of the same content that both waited for a slow read leave no draft of this run behind', async () => {
+  const h = createHarness({ path: '/docs/a.is', isDirty: false, holdInitialDraftLoad: true });
+  await tick();
+  const m2 = h.edit('M2');
+  const drafting = h.flow.writeRecovery(h.id, m2);
+  await tick();
+  assert.equal(await h.fireAutoSaveTimer(), 'saved');
+  h.initialDraftLoad.resolve();
+  await drafting;
+  await tick();
+  // Requested in this order, started in this order once the read returned.
+  assert.deepEqual(h.log.filter((entry) => entry.startsWith('draft:')), ['draft:write:M2', 'draft:delete']);
+  assert.deepEqual(h.draftLabels(), []);
+  assert.equal(h.prompt(), undefined);
 });
