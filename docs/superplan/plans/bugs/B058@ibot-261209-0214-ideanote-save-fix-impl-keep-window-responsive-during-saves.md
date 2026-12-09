@@ -2,7 +2,7 @@
 id: "B058@ibot-261209-0214-ideanote-save-fix-impl"
 title: "Keep the window responsive while large documents save"
 type: "bugfix"
-status: "in_progress"
+status: "complete"
 summary: "Run document and recovery persistence off the native main thread with per-target ordering, write at most one recovery draft per pause, and stop slow saves from raising a false File conflict."
 source: "docs/superplan/human/bugs.md"
 created: "2026-12-09"
@@ -209,8 +209,27 @@ Reopened on 2026-12-09 after the second independent review. Within the approved 
 - `npm run build`; `cd src-tauri && cargo test`; `node --test --test-concurrency=1 --test-reporter=dot tests/*.test.mjs`
 - Instrumented release build: edit during the first save, `p18-img5` native stalls, edit during slow saves, external modification.
 
-- [ ] Both review defects are fixed with behavior tests.
-- [ ] Every snapshot-then-await point of the save flow is audited against the invariant.
+- [x] Both review defects are fixed with behavior tests.
+- [x] Every snapshot-then-await point of the save flow is audited against the invariant.
+
+Decisions:
+- An autosave is settled inside the save queue, right after its write, by the same function as a manual save. The editor-side completion callback, the edit-version guard, and the trigger-key guard are removed: model identity covers every kind of change, and the editors no longer need counters that happen to cover all of them.
+- When an autosave finds newer content it keeps the document dirty and leaves the existing draft alone; it does not write a fresh draft the way a manual save does. A draft per autosave would double the serialization cost while the user keeps editing a large document, and the next autosave follows within the debounce. The draft written during the save names the replaced modification time, so restoring it after a crash in that window asks for Save As.
+- The autosave hook schedules another run after `unsaved-edits` and `superseded`, not after a failure. The IdeaSketch trigger also follows the store revision, so a structural change schedules an autosave even after a failed one.
+- An autosave whose content the last save of the same file already wrote skips the write after the inspection passed. This also removes the duplicate write noted under Task 5.
+- Rename, move, trash, and Workspace-root rename hold the save lane of every open document they affect. The reviewed window (a save that read the old path but has not reached the native queue) was reproduced in the flow test, not in the running application.
+- Reload, the close and exit prompts, and the draft-delete-on-exit timing are unchanged; the audit found no state in which they break the invariant. Not changed because they need new user-visible text or are outside this bug: a notice when a save-and-close is cancelled by edits made during the save; Save As onto the path of another open document; a Recents rename resetting the `conflict` status of a standalone document (both of the latter exist on master).
+
+Verification evidence (2026-12-09, Apple M4 Pro):
+- Red/green: the two review scenarios fail on `96bef68` (`save:start:M3` after `save:end:M4`; document clean with `M2-reordered` only in memory) and pass with the fix. `tests/documentSaveFlow.test.mjs` now has 25 tests, all passing.
+- `npm run build` passed; `cd src-tauri && cargo test` passed (188 tests); `node --test --test-concurrency=1 tests/*.test.mjs`: 746 tests, 741 passed, 4 skipped, 1 failed (the unrelated `tests/recentFiles.test.mjs` "Recents sort by opened time…" baseline failure).
+- Instrumented release build of this fix, same driver as Task 5:
+  - Edit 1.5 s into the 6 s first save of an untitled document: stays dirty after the manual save, the follow-up autosave writes x=3, no draft left. With `kill -9` right after the manual save: disk x=0, one draft for the saved path holds x=3, the reopened file offers it and restores x=3. Cmd+S on a saved document with an edit during the save ends with x=6 on disk.
+  - `p18-img5`: no native main-thread stall; write commands off the main thread; per pause one draft and one save.
+  - `p18-img12` edited during slow saves: no notice, a save for every pause. Native stalls 341–435 ms per pause over two runs; the Task 5 build rerun in the same session shows 340–375 ms, so the level is unchanged.
+  - A file replaced by another process still raises `File conflict`, keeps the external bytes, and the draft restores x=60 after `kill -9`.
+- JS main-thread stall figures are not usable in this session either (WebView timers aligned to 1 s).
+- Not exercised in the running application: the two review scenarios themselves (they need an agent page operation or a three-save interleaving), rename during a save, Workspace mode, Windows, and the Markdown editor.
 
 ## References
 - `docs/superplan/human/bugs.md#B058@ibot-261209-0214-ideanote-save-fix-impl`
