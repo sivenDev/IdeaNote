@@ -531,7 +531,8 @@ test('host registration lifecycle survives StrictMode replay and document switch
 });
 
 test('saved editable documents autosave in both modes while Page-scoped Cameras remain inside IdeaSketch', () => {
-  assert.match(source, /enabled: Boolean\(document\.filePath\) && !readOnly && document\.status === "editable"/);
+  assert.match(source, /const autoSaveEnabled = Boolean\(document\.filePath\) && !readOnly && document\.status === "editable";/);
+  assert.match(source, /useAutoSave\(\{\s*enabled: autoSaveEnabled,/);
   assert.doesNotMatch(source, /enabled: document\.mode === "workspace"/);
   assert.match(source, /<SlideCanvas/);
   assert.match(source, /<IdeaSketchNavigator/);
@@ -572,4 +573,24 @@ test('selection conversion stays inside the active Page draft boundary', () => {
   assert.match(source, /requestAnimationFrame/);
   assert.doesNotMatch(source, /buildCurrentPageStyleConversion|buildNewPageStyleConversion/);
   assert.match(canvas, /onConvertSelection=\{handleConvertSelection\}/);
+});
+
+test('recovery drafts are deduplicated, skipped only for an idle autosave, and written when autosave fails', async () => {
+  const { readFile: read } = await import('node:fs/promises');
+  const editor = await read(new URL('../src/components/IdeaSketchEditor.tsx', import.meta.url), 'utf8');
+  const layout = await read(new URL('../src/components/EditorLayout.tsx', import.meta.url), 'utf8');
+  const effect = editor.match(/useEffect\(\(\) => \{\s*if \(readOnly \|\| \(!document\.isDirty && !hasPendingCommit\)\) return;[\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
+
+  assert.match(editor, /createRecoveryDraftTracker\(\)/);
+  assert.match(effect, /isAutoSaveImminent\(\{/);
+  assert.match(effect, /writeRecoveryDraftNow\(\)/);
+  assert.doesNotMatch(effect, /onWriteRecovery\]|, onWriteRecovery,/, 'the callback identity must not re-arm the timer');
+  assert.match(editor, /recoveryDrafts\.claim\(document\.id, model\)/);
+  assert.match(editor, /recoveryDrafts\.release\(/);
+  assert.match(editor, /onSaveError: \(error\) => \{[\s\S]*?writeRecoveryDraftNow\(\);/);
+  assert.match(editor, /autoSavesInFlightRef\.current \+= 1/);
+
+  const handler = layout.match(/const handleWriteRecovery = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
+  assert.match(handler, /latestDocuments\.current\.find/);
+  assert.match(handler, /\}, \[\]\);$/, 'handleWriteRecovery must keep a stable identity');
 });
