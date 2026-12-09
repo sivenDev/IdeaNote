@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { DocumentModel } from "../types";
 import { buildAutoSaveTriggerKey } from "../lib/autoSaveSignature";
+import { runAutoSaveAttempt } from "../lib/autoSaveAttempt";
 
 interface UseAutoSaveOptions {
   enabled: boolean;
@@ -39,18 +40,11 @@ export function useAutoSave({
   useEffect(() => {
     if (!enabled || !filePath || !isDirty) return;
     const scheduledKey = triggerKey;
-    const timeout = window.setTimeout(async () => {
-      try {
-        const editVersion = callbacksRef.current.getEditVersion();
-        const saved = await callbacksRef.current.onSave(callbacksRef.current.getModel());
-        if (saved === false) return;
-        if (
-          triggerKeyRef.current === scheduledKey
-          && callbacksRef.current.getEditVersion() === editVersion
-        ) callbacksRef.current.onSaveComplete();
-      } catch (cause) {
-        callbacksRef.current.onSaveError(cause instanceof Error ? cause : new Error(String(cause)));
-      }
+    const timeout = window.setTimeout(() => {
+      void runAutoSaveAttempt(
+        () => callbacksRef.current,
+        () => triggerKeyRef.current === scheduledKey,
+      );
     }, debounceMs);
     return () => window.clearTimeout(timeout);
   }, [debounceMs, enabled, filePath, isDirty, triggerKey]);

@@ -581,16 +581,14 @@ test('recovery drafts are deduplicated, skipped only for an idle autosave, and w
   const layout = await read(new URL('../src/components/EditorLayout.tsx', import.meta.url), 'utf8');
   const effect = editor.match(/useEffect\(\(\) => \{\s*if \(readOnly \|\| \(!document\.isDirty && !hasPendingCommit\)\) return;[\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
 
-  assert.match(editor, /createRecoveryDraftTracker\(\)/);
+  assert.match(layout, /recoveryDrafts: createRecoveryDraftTracker\(\)/);
   assert.match(effect, /isAutoSaveImminent\(\{/);
   assert.match(effect, /writeRecoveryDraftNow\(\)/);
   assert.doesNotMatch(effect, /onWriteRecovery\]|, onWriteRecovery,/, 'the callback identity must not re-arm the timer');
-  assert.match(editor, /recoveryDrafts\.claim\(document\.id, model\)/);
-  assert.match(editor, /recoveryDrafts\.release\(/);
+  assert.doesNotMatch(editor, /createRecoveryDraftTracker/, 'deduplication belongs to the save flow, which also deletes drafts');
   assert.match(editor, /onSaveError: \(error\) => \{[\s\S]*?writeRecoveryDraftNow\(\);/);
   assert.match(editor, /autoSavesInFlightRef\.current \+= 1/);
 
-  const handler = layout.match(/const handleWriteRecovery = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
-  assert.match(handler, /latestDocuments\.current\.find/);
-  assert.match(handler, /\}, \[\]\);$/, 'handleWriteRecovery must keep a stable identity');
+  assert.match(layout, /writeRecovery: handleWriteRecovery,/);
+  assert.match(layout, /const saveFlow = useMemo\(\(\) => createDocumentSaveFlow\(\{[\s\S]*?\}\), \[dispatch, saveQueue, saveStandaloneDocumentWithTracking\]\);/, 'handleWriteRecovery must keep a stable identity');
 });

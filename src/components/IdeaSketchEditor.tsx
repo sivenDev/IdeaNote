@@ -5,7 +5,7 @@ import { PanelLeft, PanelLeftClose } from "lucide-react";
 import type { DocumentModel, DocumentSession, IdeaSketchDocument, IdeaSketchPage } from "../types";
 import { useEditorSession } from "../hooks/useEditorSession";
 import { useAutoSave } from "../hooks/useAutoSave";
-import { createRecoveryDraftTracker, isAutoSaveImminent } from "../lib/recoveryDraftPolicy";
+import { isAutoSaveImminent } from "../lib/recoveryDraftPolicy";
 import { useSettings } from "../hooks/useSettings";
 import {
   createEmptyIdeaSketchPage,
@@ -508,22 +508,18 @@ export function IdeaSketchEditor({
 
   const autoSaveEnabled = Boolean(document.filePath) && !readOnly && document.status === "editable";
   const autoSavesInFlightRef = useRef(0);
-  const recoveryDrafts = useMemo(() => createRecoveryDraftTracker(), []);
   const recoveryWriterRef = useRef({ displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery });
   recoveryWriterRef.current = { displayName: document.displayName ?? document.filePath, flushAndGetDocument, onWriteRecovery };
-  // Writes a recovery draft for the current content unless the same model
-  // object was already written; one editing pause therefore costs one draft.
+  // Writes a recovery draft for the current content. The host skips a model
+  // object it already wrote, so one editing pause costs one draft.
   // Collaborators are read through a ref so their identity cannot re-arm the
   // recovery timer.
   const writeRecoveryDraftNow = useCallback(() => {
     const { displayName, flushAndGetDocument: snapshot, onWriteRecovery: write } = recoveryWriterRef.current;
-    const model = snapshot();
-    if (!recoveryDrafts.claim(document.id, model)) return;
-    write(document.id, model).catch((error) => {
-      recoveryDrafts.release(document.id, model);
+    write(document.id, snapshot()).catch((error) => {
       console.warn(`Recovery draft could not be written for ${displayName}:`, error);
     });
-  }, [document.id, recoveryDrafts]);
+  }, [document.id]);
 
   useAutoSave({
     enabled: autoSaveEnabled,

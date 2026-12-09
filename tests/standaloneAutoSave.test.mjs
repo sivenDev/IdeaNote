@@ -3,17 +3,21 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../src/components/EditorLayout.tsx', import.meta.url), 'utf8');
+// The save flow itself lives in documentSaveFlow.ts; its behavior is covered
+// by tests/documentSaveFlow.test.mjs. These checks only pin the wiring.
+const flow = await readFile(new URL('../src/lib/documentSaveFlow.ts', import.meta.url), 'utf8');
+const autoSaveFlow = flow.match(/const autoSave = async \([\s\S]*?\n  \};\n/)?.[0] ?? '';
+const manualSaveFlow = flow.match(/const saveDocument = async \([\s\S]*?\n  \};\n/)?.[0] ?? '';
 
 test('standalone autosave uses target inspection, the standalone writer, and stable completion metadata', () => {
-  const handler = source.match(/const handleAutoSave = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
-
-  assert.match(handler, /if \(!document \|\| !document\.filePath \|\| document\.status !== "editable"\)/);
-  assert.match(handler, /await inspectDocumentTarget\(document\)/);
-  assert.match(handler, /document\.mode === "workspace"/);
-  assert.match(handler, /saveStandaloneDocumentWithTracking\(document, model\)/);
-  assert.match(handler, /pendingAutoSaveModified\.current\.set\(sessionId, sourceModified\)/);
-  assert.match(handler, /SET_DOCUMENT_SOURCE_MODIFIED/);
-  assert.doesNotMatch(handler, /document\.mode !== "workspace"/);
+  assert.match(autoSaveFlow, /if \(!document \|\| !document\.filePath \|\| document\.status !== "editable"\)/);
+  assert.match(autoSaveFlow, /await host\.inspectTarget\(document\)/);
+  assert.match(autoSaveFlow, /document\.mode === "workspace"/);
+  assert.match(autoSaveFlow, /host\.saveStandaloneDocument\(document, model\)/);
+  assert.match(autoSaveFlow, /pendingAutoSaveModified\.set\(sessionId, sourceModified\)/);
+  assert.match(autoSaveFlow, /SET_DOCUMENT_SOURCE_MODIFIED/);
+  assert.doesNotMatch(autoSaveFlow, /document\.mode !== "workspace"/);
+  assert.match(source, /inspectTarget: \(document\) => saveFlowCollaborators\.current\.inspectDocumentTarget\(document\)/);
 });
 
 test('manual and automatic standalone saves share application-owned write tracking', () => {
@@ -23,22 +27,22 @@ test('manual and automatic standalone saves share application-owned write tracki
   assert.match(source, /standaloneExpectedModified/);
   assert.match(source, /isApplicationOwnedStandaloneInspection/);
 
-  const calls = source.match(/saveStandaloneDocumentWithTracking\(/g) ?? [];
-  assert.equal(calls.length, 2, 'manual and autosave calls should share one boundary');
+  assert.match(source, /saveStandaloneDocument: saveStandaloneDocumentWithTracking,/, 'manual and autosave calls should share one boundary');
+  assert.equal((flow.match(/host\.saveStandaloneDocument\(/g) ?? []).length, 2);
+  assert.doesNotMatch(source.replace(/const saveStandaloneDocumentWithTracking = useCallback[\s\S]*?\n  \}, \[\]\);/, ''), /saveStandaloneDocument\(/);
 });
 
 test('saves of one document are serialized and inspect against the freshest state and own writes', () => {
-  const autoSave = source.match(/const handleAutoSave = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
-  const manualSave = source.match(/const saveDocument = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
   const inspect = source.match(/const inspectDocumentTarget = useCallback\([\s\S]*?\n  \}, \[[^\]]*\]\);/)?.[0] ?? '';
 
   assert.match(source, /createDocumentSaveQueue\(\)/);
-  assert.match(autoSave, /saveQueue\.run\(sessionId, async \(\) => \{[\s\S]*\}, \{ coalescible: true \}\)/);
-  assert.match(autoSave, /latestDocuments\.current\.find/);
-  assert.match(autoSave, /saveQueue\.recordOwnedWrite\(sessionId, sourceModified\)/);
-  assert.match(autoSave, /return outcome\.status === "completed"/);
-  assert.match(manualSave, /saveQueue\.run\(document\.id, async \(\) => \{/);
-  assert.match(manualSave, /saveQueue\.recordOwnedWrite\(document\.id, /);
+  assert.match(autoSaveFlow, /host\.saveQueue\.run\(sessionId, async \(\) => \{[\s\S]*\}, \{ coalescible: true \}\)/);
+  assert.match(autoSaveFlow, /host\.getDocument\(sessionId\)/);
+  assert.match(source, /getDocument: \(sessionId\) => latestDocuments\.current\.find/);
+  assert.match(autoSaveFlow, /host\.saveQueue\.recordOwnedWrite\(sessionId, sourceModified\)/);
+  assert.match(autoSaveFlow, /return outcome\.status === "completed"/);
+  assert.match(manualSaveFlow, /host\.saveQueue\.run\(document\.id, async \(\) => \{/);
+  assert.match(manualSaveFlow, /host\.saveQueue\.recordOwnedWrite\(document\.id, /);
   assert.match(inspect, /latestDocuments\.current\.find/);
   assert.match(inspect, /classifySaveTargetInspection\(current, inspection, saveQueue\.ownedWrite\(document\.id\)\)/);
   assert.match(inspect, /saveQueue\.noteVerifiedTarget\(document\.id, /);
@@ -48,5 +52,5 @@ test('saves of one document are serialized and inspect against the freshest stat
 test('autosave reports an unpersisted run so the document is not marked saved', async () => {
   const hook = await readFile(new URL('../src/hooks/useAutoSave.ts', import.meta.url), 'utf8');
   assert.match(hook, /onSave: \(model: DocumentModel\) => Promise<boolean \| void>/);
-  assert.match(hook, /const saved = await callbacksRef\.current\.onSave\(callbacksRef\.current\.getModel\(\)\);\s*if \(saved === false\) return;/);
+  assert.match(hook, /runAutoSaveAttempt\(\s*\(\) => callbacksRef\.current,\s*\(\) => triggerKeyRef\.current === scheduledKey,\s*\)/);
 });
